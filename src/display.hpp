@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <cstring>
+#include <arm_neon.h>
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -25,10 +26,11 @@ class Display {
     bool modeset=false;
     static void require(bool ok,const char* msg) { if(!ok) throw std::runtime_error(msg); }
     void allocate(Buffer& b,uint32_t w,uint32_t h,uint32_t format,uint32_t bpp) {
-        drm_mode_create_dumb c{}; c.width=w;c.height=h;c.bpp=bpp;
+        drm_mode_create_dumb c{}; c.width=w;c.height=format==DRM_FORMAT_NV16?h*2:h;c.bpp=bpp;
         require(drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&c)==0,"CREATE_DUMB failed");
         b.handle=c.handle;b.pitch=c.pitch;b.size=c.size;
         uint32_t handles[4]={b.handle}, pitches[4]={b.pitch}, offsets[4]={};
+        if(format==DRM_FORMAT_NV16){handles[1]=b.handle;pitches[1]=b.pitch;offsets[1]=b.pitch*h;}
         require(drmModeAddFB2(fd,w,h,format,handles,pitches,offsets,&b.fb,0)==0,"AddFB2 failed");
         drm_mode_map_dumb m{};m.handle=b.handle;
         require(drmIoctl(fd,DRM_IOCTL_MODE_MAP_DUMB,&m)==0,"MAP_DUMB failed");
@@ -92,7 +94,7 @@ public:
             require(index<32,"Invalid CRTC index");
             auto* p=drmModeGetPlaneResources(fd);
             require(p!=nullptr,"No DRM planes");
-            for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY}) {
+            for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY, DRM_FORMAT_NV16}) {
             for(uint32_t i=0;i<p->count_planes && !plane;++i){
                 auto* q=drmModeGetPlane(fd,p->planes[i]);
                 if(!q)continue;
@@ -102,9 +104,9 @@ public:
                         if(plane)break;
             }
             drmModeFreePlaneResources(p);
-            require(plane!=0,"No packed YUV422 overlay plane available; inspect modetest -M vc4 -p");
+            require(plane!=0,"No compatible YUV422 overlay plane available; inspect modetest -M vc4 -p");
             allocate(background,mode.hdisplay,mode.vdisplay,DRM_FORMAT_XRGB8888,32);
-            for(auto& b:buffers)allocate(b,w,h,pixelFormat,16);
+            for(auto& b:buffers)allocate(b,w,h,pixelFormat,pixelFormat==DRM_FORMAT_NV16?8:16);
             require(drmModeSetCrtc(fd,crtc,background.fb,0,0,&connector,1,&mode)==0,"HDMI modeset failed");
             modeset=true;
             std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<mode.vrefresh<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
@@ -119,7 +121,17 @@ public:
         for(uint32_t y=0;y<h;++y){
             auto* dst=static_cast<uint8_t*>(b.data)+y*b.pitch;
             const auto* src=data+y*stride;
-            if(pixelFormat==DRM_FORMAT_UYVY)std::memcpy(dst,src,w*2);
+            if(pixelFormat==DRM_FORMAT_NV16){
+                auto* uv=dst+static_cast<size_t>(b.pitch)*h;
+                uint32_t x=0;
+                for(;x+16<=w;x+=16){
+                    auto v=vld2q_u8(src+2*x);
+                    vst1q_u8(uv+x,v.val[0]);
+                    vst1q_u8(dst+x,v.val[1]);
+                }
+                for(;x<w;++x){uv[x]=src[2*x];dst[x]=src[2*x+1];}
+            }
+            else if(pixelFormat==DRM_FORMAT_UYVY)std::memcpy(dst,src,w*2);
             else for(uint32_t x=0;x<w*2;x+=4){
                 if(pixelFormat==DRM_FORMAT_YUYV){dst[x]=src[x+1];dst[x+1]=src[x];dst[x+2]=src[x+3];dst[x+3]=src[x+2];}
                 else if(pixelFormat==DRM_FORMAT_YVYU){dst[x]=src[x+1];dst[x+1]=src[x+2];dst[x+2]=src[x+3];dst[x+3]=src[x];}
