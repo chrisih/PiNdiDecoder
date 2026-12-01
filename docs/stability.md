@@ -14,3 +14,6 @@ Phases 2–6 remain open: frame watchdog/reconnect, dashboard, persistent rollba
 2026-12-01: ARM64 PR build 43 passed at 15b51475. Added four launcher unit tests covering profile flags, invalid selections, argument/environment forwarding and malformed JSON; added separate Python/shell CI workflow. New CI result pending. Installer and web controller migration remain next; do not enable the standalone service alongside the old controller.
 
 2026-12-01: ARM64 build 46 and Player service tests run 3 passed at 6105b199. Installer now requires a matched artifact containing the web UI, launcher and unit; CI packages the service files. Existing active services are stopped before replacement and restarted afterward. Legacy selections require explicit Start to enable autostart, avoiding unexpected playback. Installer failure recovery and web update migration still need work; do not merge or deploy yet. New CI pending; no hardware tests.
+
+## 2026-12-01 — update lifecycle
+ARM64 build 47 and Player service tests 4 passed for 03ed66bf. Removed legacy resume marker handling: restarting the web UI must not restart or re-enable playback. New CI pending. Remaining: transactional service state restoration, version-matched service/launcher updates, installer failure handling and hardware validation. No deployment.
