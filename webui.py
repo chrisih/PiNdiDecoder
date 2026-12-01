@@ -106,19 +106,40 @@ class Handler(BaseHTTPRequestHandler):
             except (subprocess.SubprocessError,OSError):
                 self.reply(503,"[]","application/json")
             return
+        if self.path=="/password":
+            self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Passwort ändern</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:480px;margin:40px auto;padding:20px}label,input,button{display:block;width:100%;box-sizing:border-box;margin:12px 0;padding:10px}a{color:#8abfff}</style><h1>Passwort ändern</h1><form method="post" action="/password"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>Aktuelles Passwort<input type="password" name="current" autocomplete="current-password" required></label><label>Neues Passwort<input type="password" name="new" autocomplete="new-password" minlength="12" maxlength="128" required></label><label>Neues Passwort wiederholen<input type="password" name="repeat" autocomplete="new-password" required></label><button>Passwort speichern</button></form><a href="/">Zurück</a></html>''')
+            return
         if self.path!="/": self.reply(404,"Not found"); return
         with lock:
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
             status="Aktiv" if player and player.poll() is None else "Gestoppt"
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
+        global token,csrf
         if not self.authorized(): return
         try:
             n=int(self.headers.get("Content-Length","0"))
-            if self.path!="/" or not 0<n<=8192: raise ValueError()
+            if self.path not in ("/","/password") or not 0<n<=8192: raise ValueError()
             form=parse_qs(self.rfile.read(n).decode())
             if not hmac.compare_digest(form.get("csrf",[""])[0],csrf): raise ValueError()
+            if self.path=="/password":
+                with lock:
+                    if not hmac.compare_digest(form.get("csrf",[""])[0],csrf): raise ValueError()
+                    current=form.get("current",[""])[0]
+                    new=form.get("new",[""])[0]
+                    repeat=form.get("repeat",[""])[0]
+                    if not hmac.compare_digest(current.encode(),token.encode()) or new!=repeat or not 12<=len(new)<=128 or not new.isascii() or any(ord(c)<33 or ord(c)>126 for c in new):
+                        self.reply(400,'Passwort ungültig. Aktuelles Passwort prüfen; neues Passwort: 12–128 sichtbare ASCII-Zeichen, beide Eingaben identisch. <a href="/password">Zurück</a>'); return
+                    fd,tmp=tempfile.mkstemp(dir=ROOT)
+                    try:
+                        with os.fdopen(fd,"w") as out: out.write(new)
+                        os.replace(tmp,TOKEN)
+                    finally:
+                        if os.path.exists(tmp): os.unlink(tmp)
+                    token=new
+                    csrf=secrets.token_urlsafe(32)
+                self.reply(200,'Passwort geändert. Bitte mit dem neuen Passwort anmelden. <a href="/">Zurück zur Anmeldung</a>'); return
             action=form.get("action",[""])[0]
             with lock:
                 if action=="stop": stop_player()
