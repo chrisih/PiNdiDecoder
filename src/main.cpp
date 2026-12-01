@@ -80,10 +80,12 @@ class Playback {
     std::condition_variable cv;
     LatestFrame pending;
     bool ready=false, done=false;
-    std::thread worker;
 public:
     std::atomic<uint64_t> shown{0}, replaced{0};
     std::atomic<bool> failed{false};
+private:
+    std::thread worker;
+public:
     Playback():worker([this]{
         try {
             std::unique_ptr<Display> display;
