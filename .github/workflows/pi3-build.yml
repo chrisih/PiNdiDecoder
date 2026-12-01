@@ -24,7 +24,7 @@ jobs:
           fi
       - name: Build in Debian Bookworm ARM64
         run: |
-          docker run --rm --platform linux/arm64 -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
+          docker run --rm --platform linux/arm64 -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e GITHUB_SHA -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev pkg-config
             mkdir -p /tmp/ndi
@@ -51,7 +51,7 @@ jobs:
             done < <(find /tmp/ndi -path "*/lib/aarch64-rpi4-linux-gnueabi/libndi.so*" -type f)
             test -n "$lib"
             echo "Selected SDK library: $lib"
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+            cmake -S . -B build -DPINDI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}+${GITHUB_SHA:0:8}" -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
             cmake --build build -j2
             mkdir -p dist
             install -m755 build/pindi dist/pindi
