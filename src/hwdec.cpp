@@ -118,8 +118,38 @@ int openCodec(AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
         }
         return r;
     }
-    int r=fn(ctx,codec,options);
-    if (trace && r>=0) activeContext.store(ctx);
+    AVDictionary* local=nullptr;
+    auto opts=options?options:&local;
+    auto set=dictSet.load();
+    auto get=optGet.load();
+    if(trace && !forceHardware && set) {
+        if(auto n=std::getenv("PINDI_SW_THREADS")) {
+            if(std::strlen(n)==1 && n[0]>='1' && n[0]<='4')
+                std::fprintf(stderr,"[swtrace] threads=%s status=%d\n",n,set(opts,"threads",n,0));
+        }
+        if(auto mode=std::getenv("PINDI_SW_THREAD_TYPE")) {
+            if(std::strcmp(mode,"slice")==0 || std::strcmp(mode,"frame")==0)
+                std::fprintf(stderr,"[swtrace] thread_type=%s status=%d\n",mode,set(opts,"thread_type",mode,0));
+        }
+    }
+    int r=fn(ctx,codec,opts);
+    if (trace && r>=0) {
+        activeContext.store(ctx);
+        for(auto key:{"threads","thread_type"}) {
+            int64_t value=0;
+            int status=get?get(ctx,key,0,&value):-1;
+            std::fprintf(stderr,"[swtrace] effective %s=%lld status=%d\n",key,static_cast<long long>(value),status);
+        }
+    }
+    if(local) {
+        using Free=void (*)(AVDictionary**);
+        auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
+        if(lib) {
+            auto freeDict=reinterpret_cast<Free>(dlsym(lib,"av_dict_free"));
+            if(freeDict) freeDict(&local);
+            dlclose(lib);
+        }
+    }
     return r;
 }
 int sendPacket(AVCodecContext* ctx,const AVPacket* packet) {
