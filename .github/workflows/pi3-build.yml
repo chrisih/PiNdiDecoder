@@ -67,3 +67,25 @@ jobs:
           name: pindi-pi3b-arm64-bookworm
           path: pindi-pi3b-arm64-bookworm.tar.gz
           if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: pindi-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pindi-pi3b-arm64-bookworm
+      - name: Publish successful build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          sha256sum pindi-pi3b-arm64-bookworm.tar.gz > pindi-pi3b-arm64-bookworm.tar.gz.sha256
+          gh release create "$tag" pindi-pi3b-arm64-bookworm.tar.gz pindi-pi3b-arm64-bookworm.tar.gz.sha256 --target "$GITHUB_SHA" --title "$tag" --notes "Successful ARM64 build $GITHUB_SHA" --latest
