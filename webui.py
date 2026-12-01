@@ -15,7 +15,6 @@ if not TOKEN.exists():
     TOKEN.chmod(0o600)
 token=TOKEN.read_text().strip()
 lock=threading.RLock()
-player=None
 state={"source":"","profile":"performance"}
 profiles={"performance":["--performance"],"quality":["--hwdec","--play"],"software":["--play"]}
 def service(*args):
@@ -181,8 +180,6 @@ class Handler(BaseHTTPRequestHandler):
                     before=player_version()
                     after,running=update_player()
                     message="Update installiert" if before!=after else "Version unverändert (erneut installiert)"
-                    if running:
-                        (ROOT/"resume-after-update").write_text("1")
                     self.reply(200,html.escape(message+": "+before+" → "+after)+'<p>Webinterface startet neu. <a href="/">Neu laden</a></p>')
                     self.wfile.flush()
                     subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
@@ -208,10 +205,8 @@ def shutdown(signum,frame):
 signal.signal(signal.SIGTERM,shutdown)
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
 try:
-    resume=ROOT/"resume-after-update"
-    if resume.exists():
-        resume.unlink()
-        if state["source"]: start_player(state["source"],state["profile"])
+    # systemd owns playback; restarting the web UI must not restart it.
+    (ROOT/"resume-after-update").unlink(missing_ok=True)
     server.serve_forever()
 except KeyboardInterrupt: pass
 finally:
