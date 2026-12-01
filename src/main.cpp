@@ -9,14 +9,69 @@
 #include <fstream>
 #include <algorithm>
 #include <vector>
+#include <filesystem>
+#include <sstream>
+#include <map>
+#include <cstdlib>
+#include <unistd.h>
 #include "display.hpp"
 
 using Clock = std::chrono::steady_clock;
 static volatile std::sig_atomic_t stop = 0;
 static void interrupt(int) { stop = 1; }
 
+struct Diagnostics {
+    std::string iface="eth0";
+    std::map<std::string,uint64_t> previous;
+    std::map<std::string,uint64_t> threads;
+    bool ready=false;
+    Diagnostics() { if (auto p=std::getenv("PINDI_NET_IFACE")) iface=p; }
+    void sample(double elapsed) {
+        const char* names[]={"rx_bytes","tx_bytes","rx_errors","rx_dropped","tx_errors","tx_dropped"};
+        for(auto name:names) {
+            uint64_t value=0;
+            std::ifstream in("/sys/class/net/"+iface+"/statistics/"+name);
+            if (!(in>>value)) continue;
+            if(ready && previous.count(name) && value>=previous[name]) {
+                auto delta=value-previous[name];
+                std::cout << " " << name << "=" << (std::string(name).find("bytes")!=std::string::npos ? delta*8.0/elapsed/1000000.0 : double(delta));
+            }
+            previous[name]=value;
+        }
+        std::map<std::string,uint64_t> next;
+        double peak=0; std::string peakId="-",peakName="-";
+        std::error_code ec;
+        for(std::filesystem::directory_iterator it("/proc/self/task",ec),end; !ec && it!=end; it.increment(ec)) {
+            auto id=it->path().filename().string();
+            std::ifstream in(it->path()/"stat"); std::string line;
+            if(!std::getline(in,line)) continue;
+            auto close=line.rfind(')');
+            if(close==std::string::npos) continue;
+            std::istringstream fields(line.substr(close+2));
+            std::string token; uint64_t u=0,k=0;
+            for(int field=3;field<=15 && fields>>token;++field) {
+                if(field==14) u=std::strtoull(token.c_str(),nullptr,10);
+                if(field==15) k=std::strtoull(token.c_str(),nullptr,10);
+            }
+            next[id]=u+k;
+            if(ready && threads.count(id) && next[id]>=threads[id]) {
+                double pct=100.0*(next[id]-threads[id])/sysconf(_SC_CLK_TCK)/elapsed;
+                if(pct>peak) {peak=pct;peakId=id;peakName=line.substr(line.find('(')+1,close-line.find('(')-1);}
+            }
+        }
+        threads=std::move(next);
+        if(ready) std::cout<<" peak_thread_pct="<<peak<<" tid="<<peakId<<" thread="<<peakName;
+        ready=true;
+    }
+};
 void enable_hwdec(bool hardware);
 int main(int argc, char** argv) {
+    bool diagnostics=false;
+    if (argc>1 && std::string(argv[1])=="--diag") {
+        diagnostics=true;
+        for(int i=1;i<argc;++i) argv[i]=argv[i+1];
+        --argc;
+    }
     if (argc > 1 && (std::string(argv[1]) == "--hwdec" || std::string(argv[1]) == "--swtrace")) {
         enable_hwdec(std::string(argv[1]) == "--hwdec");
         for (int i=1; i<argc; ++i) argv[i]=argv[i+1];
@@ -25,7 +80,7 @@ int main(int argc, char** argv) {
     const bool snapshot = argc == 3 && std::string(argv[1]) == "--snapshot";
     const bool play = argc == 3 && std::string(argv[1]) == "--play";
     if (argc != 2 && !play && !snapshot) {
-        std::cerr << "Usage: pindi [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
+        std::cerr << "Usage: pindi [--diag] [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
     std::signal(SIGINT, interrupt);
@@ -68,6 +123,8 @@ int main(int argc, char** argv) {
         if (!list) std::cerr << "Source not found or receiver creation failed\n";
         return list ? 0 : 1;
     }
+    Diagnostics diag;
+    if(diagnostics) { std::cout<<"[diag] iface="<<diag.iface<<" rx_bytes/tx_bytes in Mbit/s; errors/drops per interval\n"; diag.sample(1); }
     auto start = Clock::now();
     auto last = start;
     auto cpu = std::clock();
@@ -131,7 +188,18 @@ int main(int argc, char** argv) {
             NDIlib_recv_get_performance(receiver, &received, &dropped);
             std::cout << "fps=" << frames / elapsed
                       << " cpu_pct=" << 100.0 * (current - cpu) / CLOCKS_PER_SEC / elapsed
-                      << " sdk_video_drops=" << dropped.video_frames << std::endl;
+                      << " sdk_video_drops=" << dropped.video_frames;
+            if(diagnostics) {
+                NDIlib_recv_queue_t queue{};
+                NDIlib_recv_get_queue(receiver,&queue);
+                std::cout<<" t="<<std::chrono::duration<double>(now-start).count()
+                         <<" sdk_received="<<received.video_frames
+                         <<" queue_video="<<queue.video_frames
+                         <<" queue_audio="<<queue.audio_frames
+                         <<" connections="<<NDIlib_recv_get_no_connections(receiver);
+                diag.sample(elapsed);
+            }
+            std::cout<<std::endl;
             frames = 0; last = now; cpu = current;
         }
     }
