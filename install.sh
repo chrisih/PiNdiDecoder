@@ -20,7 +20,7 @@ if ((wired)); then
   [[ $answer == y || $answer == Y ]] || exit 1
 fi
 sudo apt-get update
-sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh libdrm2
+sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh libdrm2 python3
 if [[ ${VERSION_CODENAME:-} == trixie ]]; then
   sudo apt-get install -y libavcodec61 libavutil59
 else
@@ -67,6 +67,28 @@ if ((wired)); then
   fi
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
+# Install web controller as an optional manually started service.
+curl -fL --retry 3 https://raw.githubusercontent.com/chrisih/PiNdiDecoder/main/webui.py -o "$tmp/webui.py"
+sudo install -m755 "$tmp/webui.py" /usr/local/bin/pindi-webui
+sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
+[Unit]
+Description=PiNdiDecoder Web UI
+After=network-online.target avahi-daemon.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+if sudo systemctl is-active --quiet pindi-webui; then
+  sudo systemctl restart pindi-webui
+fi
+echo "Web UI: sudo systemctl start pindi-webui"
+echo "Password: sudo cat /var/lib/pindi/web-token"
 echo "Installed. Run: pindi --list"
 echo "HDMI: sudo pindi --play SOURCE"
 echo "Experimental H264 hardware: sudo pindi --hwdec --play SOURCE"
