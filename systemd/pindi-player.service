@@ -1,0 +1,17 @@
+[Unit]
+Description=PiNdiDecoder HDMI player
+Wants=network-online.target
+After=network-online.target avahi-daemon.service
+ConditionPathExists=/var/lib/pindi/selection.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/pindi/player-launch.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
