@@ -105,6 +105,20 @@ int main(int argc, char** argv) {
                 settings.source_to_connect_to = sources[i];
                 settings.color_format = NDIlib_recv_color_format_fastest;
                 settings.bandwidth = NDIlib_recv_bandwidth_highest;
+                if (auto mode=std::getenv("PINDI_COLOR")) {
+                    std::string color(mode);
+                    if(color=="uyvy") settings.color_format=NDIlib_recv_color_format_UYVY_BGRA;
+                    else if(color=="best") settings.color_format=NDIlib_recv_color_format_best;
+                    else if(color=="bgra") settings.color_format=NDIlib_recv_color_format_BGRX_BGRA;
+                    else if(color!="fastest") { std::cerr<<"Invalid PINDI_COLOR\n"; break; }
+                    std::cout<<"[recv] color="<<color<<'\n';
+                }
+                if (auto mode=std::getenv("PINDI_BANDWIDTH")) {
+                    std::string bandwidth(mode);
+                    if(bandwidth=="low") settings.bandwidth=NDIlib_recv_bandwidth_lowest;
+                    else if(bandwidth!="high") { std::cerr<<"Invalid PINDI_BANDWIDTH\n"; break; }
+                    std::cout<<"[recv] bandwidth="<<bandwidth<<'\n';
+                }
                 settings.allow_video_fields = false;
                 receiver = NDIlib_recv_create_v3(&settings);
                 break;
