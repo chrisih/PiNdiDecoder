@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <cstring>
+#include <cerrno>
 #include <arm_neon.h>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@ class Display {
     drmModeCrtc* saved=nullptr;
     struct Buffer { uint32_t handle=0, pitch=0, fb=0; uint64_t size=0; void* data=MAP_FAILED; } buffers[2];
     unsigned next=0;
+    unsigned crtcIndex=0;
     uint32_t pixelFormat=DRM_FORMAT_UYVY;
     uint32_t width=0,height=0;
     bool modeset=false;
@@ -92,6 +94,7 @@ public:
             int index=0;while(index<r->count_crtcs && r->crtcs[index]!=crtc)++index;
             drmModeFreeResources(r);
             require(index<32,"Invalid CRTC index");
+            crtcIndex=static_cast<unsigned>(index);
             auto* p=drmModeGetPlaneResources(fd);
             require(p!=nullptr,"No DRM planes");
             for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY, DRM_FORMAT_NV16}) {
@@ -139,8 +142,10 @@ public:
             }
         }
         require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,0,0,w<<16,h<<16)==0,"UYVY plane update failed");
-        drmVBlank v{};v.request.type=DRM_VBLANK_RELATIVE;v.request.sequence=1;
-        require(drmWaitVBlank(fd,&v)==0,"Vblank wait failed");
+        drmVBlank v{};v.request.type=static_cast<drmVBlankSeqType>(DRM_VBLANK_RELATIVE | (crtcIndex << DRM_VBLANK_HIGH_CRTC_SHIFT));v.request.sequence=1;
+        int rc;
+        do { rc=drmWaitVBlank(fd,&v); } while(rc!=0 && errno==EINTR);
+        if(rc!=0) throw std::runtime_error("Vblank wait failed on CRTC index "+std::to_string(crtcIndex)+": "+std::strerror(errno));
         next^=1;
     }
 };
