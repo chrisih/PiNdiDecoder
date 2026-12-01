@@ -33,16 +33,21 @@ fi
 mkdir "$tmp/player"
 tar -xzf "$artifact" -C "$tmp/player"
 test -f "$tmp/player/pindi"
-cd "$tmp"
-curl -fL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz -o sdk.tar.gz
-tar -xzf sdk.tar.gz
-echo "Review and accept the NDI SDK license in the official installer."
-bash ./Install_NDI_SDK_v6_Linux.sh
-lib="$tmp/NDI SDK for Linux/lib/aarch64-rpi4-linux-gnueabi"
-test -d "$lib"
-sudo install -d /usr/local/lib
-sudo cp -a "$lib"/libndi.so* /usr/local/lib/
-sudo ldconfig
+# Reuse an already installed NDI v6 runtime on updates.
+if ! ldconfig -p | grep 'libndi.so.6 ' >/dev/null; then
+  cd "$tmp"
+  curl -fL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz -o sdk.tar.gz
+  tar -xzf sdk.tar.gz
+  echo "Review and accept the NDI SDK license in the official installer."
+  bash ./Install_NDI_SDK_v6_Linux.sh
+  lib="$tmp/NDI SDK for Linux/lib/aarch64-rpi4-linux-gnueabi"
+  test -d "$lib"
+  sudo install -d /usr/local/lib
+  sudo cp -a "$lib"/libndi.so* /usr/local/lib/
+  sudo ldconfig
+else
+  echo "Existing NDI v6 runtime found; skipping SDK installation."
+fi
 sudo systemctl enable --now avahi-daemon
 sudo install -m755 "$tmp/player/pindi" /usr/local/bin/pindi
 deps=$(ldd /usr/local/bin/pindi)
