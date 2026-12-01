@@ -18,3 +18,6 @@ target_compile_options(pindi PRIVATE -Wall -Wextra -Wpedantic)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 target_link_libraries(pindi PRIVATE PkgConfig::DRM)
+
+find_package(Threads REQUIRED)
+target_link_libraries(pindi PRIVATE Threads::Threads)
