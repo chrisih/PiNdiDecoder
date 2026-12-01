@@ -5,14 +5,17 @@
 #include <iostream>
 #include <string>
 #include <cstdint>
+#include <memory>
+#include "display.hpp"
 
 using Clock = std::chrono::steady_clock;
 static volatile std::sig_atomic_t stop = 0;
 static void interrupt(int) { stop = 1; }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: pindi --list | pindi SOURCE\n";
+    const bool play = argc == 3 && std::string(argv[1]) == "--play";
+    if (argc != 2 && !play) {
+        std::cerr << "Usage: pindi --list | pindi SOURCE | pindi --play SOURCE\n";
         return 2;
     }
     std::signal(SIGINT, interrupt);
@@ -32,7 +35,7 @@ int main(int argc, char** argv) {
         const auto* sources = NDIlib_find_get_current_sources(finder, &count);
         if (!list) {
             for (uint32_t i = 0; i < count; ++i) {
-                if (std::string(argv[1]) != sources[i].p_ndi_name) continue;
+                if (std::string(argv[play ? 2 : 1]) != sources[i].p_ndi_name) continue;
                 NDIlib_recv_create_v3_t settings{};
                 settings.source_to_connect_to = sources[i];
                 settings.color_format = NDIlib_recv_color_format_fastest;
@@ -60,7 +63,8 @@ int main(int argc, char** argv) {
     auto cpu = std::clock();
     uint64_t frames = 0, total = 0;
     bool error = false;
-    while (!stop && Clock::now() - start < std::chrono::seconds(60)) {
+    std::unique_ptr<Display> display;
+    while (!stop && (play || Clock::now() - start < std::chrono::seconds(60))) {
         NDIlib_video_frame_v2_t video{};
         auto type = NDIlib_recv_capture_v3(receiver, &video, nullptr, nullptr, 100);
         if (type == NDIlib_frame_type_video) {
@@ -68,8 +72,20 @@ int main(int argc, char** argv) {
                 std::cout << "Video: " << video.xres << 'x' << video.yres
                           << " rate " << video.frame_rate_N << '/' << video.frame_rate_D
                           << " FourCC " << static_cast<unsigned>(video.FourCC) << '\n';
-            ++frames; ++total;
+            try {
+                if (play) {
+                    if (video.FourCC != NDIlib_FourCC_video_type_UYVY)
+                        throw std::runtime_error("HDMI mode requires UYVY input");
+                    if (!display) display = std::make_unique<Display>(video.xres,video.yres);
+                    display->show(video.p_data,video.line_stride_in_bytes,video.xres,video.yres);
+                }
+                ++frames; ++total;
+            } catch (const std::exception& e) {
+                std::cerr << e.what() << '\n';
+                error = true;
+            }
             NDIlib_recv_free_video_v2(receiver, &video);
+            if (error) break;
         }
         if (type == NDIlib_frame_type_error) { error = true; break; }
         auto now = Clock::now();
