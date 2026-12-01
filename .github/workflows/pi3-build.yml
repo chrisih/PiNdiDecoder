@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     env:
       NDI_SDK_URL: ${{ vars.NDI_SDK_URL }}
+      NDI_ACCEPT_EULA: ${{ vars.NDI_ACCEPT_EULA }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate SDK configuration
@@ -23,12 +24,22 @@ jobs:
           fi
       - name: Build in Debian Bookworm ARM64
         run: |
-          docker run --rm --platform linux/arm64 -e NDI_SDK_URL -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
+          docker run --rm --platform linux/arm64 -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils
             mkdir -p /tmp/ndi
             curl --fail --location --retry 3 "$NDI_SDK_URL" -o /tmp/ndi/sdk.tar.gz
             tar -xf /tmp/ndi/sdk.tar.gz -C /tmp/ndi
+            installer=$(find /tmp/ndi -name Install_NDI_SDK_v6_Linux.sh -type f -print -quit)
+            if [ -n "$installer" ]; then
+              if [ "$NDI_ACCEPT_EULA" != "yes" ]; then
+                echo "Review NDI SDK license and set NDI_ACCEPT_EULA=yes if accepted."
+                exit 1
+              fi
+              cd /tmp/ndi
+              printf "y\n" | PAGER=cat timeout 180 bash "$installer"
+              cd /src
+            fi
             header=$(find /tmp/ndi -name Processing.NDI.Lib.h -print -quit)
             test -n "$header"
             lib=""
@@ -37,8 +48,9 @@ jobs:
                 lib="$candidate"
                 break
               fi
-            done < <(find /tmp/ndi -name "libndi.so*" -type f)
+            done < <(find /tmp/ndi -path "*/lib/aarch64-rpi4-linux-gnueabi/libndi.so*" -type f)
             test -n "$lib"
+            echo "Selected SDK library: $lib"
             cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
             cmake --build build -j2
             mkdir -p dist
