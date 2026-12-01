@@ -1,0 +1,57 @@
+name: Raspberry Pi 3B ARM64
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    env:
+      NDI_SDK_URL: ${{ vars.NDI_SDK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate SDK configuration
+        run: |
+          if [ -z "$NDI_SDK_URL" ]; then
+            echo "::error::Set repository Actions variable NDI_SDK_URL to an authorized Linux SDK archive URL."
+            exit 1
+          fi
+      - name: Build in Debian Bookworm ARM64
+        run: |
+          docker run --rm --platform linux/arm64 -e NDI_SDK_URL -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
+            apt-get update
+            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils
+            mkdir -p /tmp/ndi
+            curl --fail --location --retry 3 "$NDI_SDK_URL" -o /tmp/ndi/sdk.tar.gz
+            tar -xf /tmp/ndi/sdk.tar.gz -C /tmp/ndi
+            header=$(find /tmp/ndi -name Processing.NDI.Lib.h -print -quit)
+            test -n "$header"
+            lib=""
+            while IFS= read -r candidate; do
+              if readelf -h "$candidate" 2>/dev/null | grep -q AArch64; then
+                lib="$candidate"
+                break
+              fi
+            done < <(find /tmp/ndi -name "libndi.so*" -type f)
+            test -n "$lib"
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+            cmake --build build -j2
+            mkdir -p dist
+            install -m755 build/pindi dist/pindi
+            strip dist/pindi
+            file dist/pindi
+            readelf -h dist/pindi | grep AArch64
+            readelf -d dist/pindi
+            cp README.md dist/
+            tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pindi-pi3b-arm64-bookworm
+          path: pindi-pi3b-arm64-bookworm.tar.gz
+          if-no-files-found: error
