@@ -18,25 +18,37 @@ lock=threading.RLock()
 player=None
 state={"source":"","profile":"performance"}
 profiles={"performance":["--performance"],"quality":["--hwdec","--play"],"software":["--play"]}
+def service(*args):
+    return subprocess.run(["systemctl", *args, "pindi-player.service"], check=True, timeout=20)
+
+def player_running():
+    return subprocess.run(["systemctl", "is-active", "--quiet", "pindi-player.service"], timeout=5).returncode == 0
+
 def stop_player():
-    global player
-    if player and player.poll() is None:
-        player.terminate()
-        try: player.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            player.kill()
-            player.wait()
-    player=None
+    service("disable", "--now")
+
 def start_player(source,profile):
-    global player,state
-    stop_player()
-    env=os.environ.copy()
-    env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"
-    player=subprocess.Popen(["/usr/local/bin/pindi",*profiles[profile],source],env=env)
-    state={"source":source,"profile":profile}
+    global state
+    if not source or len(source)>512 or "\x00" in source or profile not in profiles:
+        raise ValueError("Invalid selection")
+    previous=state.copy()
+    selection=ROOT/"selection.json"
+    old=selection.read_bytes() if selection.exists() else None
     tmp=ROOT/"selection.tmp"
-    tmp.write_text(json.dumps(state))
-    tmp.replace(ROOT/"selection.json")
+    tmp.write_text(json.dumps({"source":source,"profile":profile}))
+    tmp.replace(selection)
+    try:
+        service("restart")
+        service("enable")
+    except (OSError,subprocess.SubprocessError):
+        if old is None:
+            selection.unlink(missing_ok=True)
+        else:
+            tmp.write_bytes(old)
+            tmp.replace(selection)
+        state=previous
+        raise
+    state={"source":source,"profile":profile}
 def player_version(path="/usr/local/bin/pindi"):
     try:
         result=subprocess.run([str(path),"--version"],capture_output=True,text=True,timeout=3,check=True)
@@ -82,7 +94,7 @@ def update_player():
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
         shutil.copy2(ui,d/"ui-backup")
-        running=player is not None and player.poll() is None
+        running=player_running()
         shutil.copy2(target,d/"backup")
         stop_player()
         try:
@@ -91,7 +103,7 @@ def update_player():
             if running:
                 start_player(state["source"],state["profile"])
                 time.sleep(2)
-                if player.poll() is not None: raise ValueError("New player exited")
+                if not player_running(): raise ValueError("New player exited")
         except Exception:
             stop_player()
             os.replace(d/"backup",target)
@@ -134,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
-            status="Aktiv" if player and player.poll() is None else "Gestoppt"
+            status="Aktiv" if player_running() else "Gestoppt"
             version=html.escape(player_version())
         self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
@@ -204,4 +216,4 @@ try:
 except KeyboardInterrupt: pass
 finally:
     server.server_close()
-    with lock: stop_player()
+
