@@ -26,7 +26,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
-            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev
+            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev pkg-config
             mkdir -p /tmp/ndi
             curl --fail --location --retry 3 "$NDI_SDK_URL" -o /tmp/ndi/sdk.tar.gz
             tar -xf /tmp/ndi/sdk.tar.gz -C /tmp/ndi
