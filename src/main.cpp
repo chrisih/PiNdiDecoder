@@ -15,17 +15,17 @@ using Clock = std::chrono::steady_clock;
 static volatile std::sig_atomic_t stop = 0;
 static void interrupt(int) { stop = 1; }
 
-void enable_hwdec();
+void enable_hwdec(bool hardware);
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--hwdec") {
-        enable_hwdec();
+    if (argc > 1 && (std::string(argv[1]) == "--hwdec" || std::string(argv[1]) == "--swtrace")) {
+        enable_hwdec(std::string(argv[1]) == "--hwdec");
         for (int i=1; i<argc; ++i) argv[i]=argv[i+1];
         --argc;
     }
     const bool snapshot = argc == 3 && std::string(argv[1]) == "--snapshot";
     const bool play = argc == 3 && std::string(argv[1]) == "--play";
     if (argc != 2 && !play && !snapshot) {
-        std::cerr << "Usage: pindi [--hwdec] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
+        std::cerr << "Usage: pindi [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
     std::signal(SIGINT, interrupt);
