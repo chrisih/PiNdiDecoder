@@ -6,6 +6,9 @@
 #include <string>
 #include <cstdint>
 #include <memory>
+#include <fstream>
+#include <algorithm>
+#include <vector>
 #include "display.hpp"
 
 using Clock = std::chrono::steady_clock;
@@ -13,9 +16,10 @@ static volatile std::sig_atomic_t stop = 0;
 static void interrupt(int) { stop = 1; }
 
 int main(int argc, char** argv) {
+    const bool snapshot = argc == 3 && std::string(argv[1]) == "--snapshot";
     const bool play = argc == 3 && std::string(argv[1]) == "--play";
-    if (argc != 2 && !play) {
-        std::cerr << "Usage: pindi --list | pindi SOURCE | pindi --play SOURCE\n";
+    if (argc != 2 && !play && !snapshot) {
+        std::cerr << "Usage: pindi --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
     std::signal(SIGINT, interrupt);
@@ -35,7 +39,7 @@ int main(int argc, char** argv) {
         const auto* sources = NDIlib_find_get_current_sources(finder, &count);
         if (!list) {
             for (uint32_t i = 0; i < count; ++i) {
-                if (std::string(argv[play ? 2 : 1]) != sources[i].p_ndi_name) continue;
+                if (std::string(argv[(play || snapshot) ? 2 : 1]) != sources[i].p_ndi_name) continue;
                 NDIlib_recv_create_v3_t settings{};
                 settings.source_to_connect_to = sources[i];
                 settings.color_format = NDIlib_recv_color_format_fastest;
@@ -73,6 +77,31 @@ int main(int argc, char** argv) {
                           << " rate " << video.frame_rate_N << '/' << video.frame_rate_D
                           << " FourCC " << static_cast<unsigned>(video.FourCC) << '\n';
             try {
+                if (snapshot && Clock::now()-start >= std::chrono::seconds(5)) {
+                    if (video.FourCC != NDIlib_FourCC_video_type_UYVY || !video.p_data || video.xres <= 0 || video.yres <= 0 || video.xres%2 || video.line_stride_in_bytes < video.xres*2)
+                        throw std::runtime_error("Snapshot requires valid UYVY input");
+                    std::ofstream out("pindi-snapshot.ppm",std::ios::binary);
+                    out << "P6\n" << video.xres << ' ' << video.yres << "\n255\n";
+                    std::vector<unsigned char> row(video.xres*3);
+                    auto clip=[](int x){return static_cast<unsigned char>(std::clamp(x,0,255));};
+                    for(int y=0;y<video.yres;++y){
+                        const auto* p=video.p_data+static_cast<size_t>(y)*video.line_stride_in_bytes;
+                        for(int x=0;x<video.xres;x+=2){
+                            int u=p[2*x]-128,v=p[2*x+2]-128;
+                            for(int k=0;k<2;++k){
+                                int l=298*(p[2*x+1+2*k]-16);
+                                row[3*(x+k)]=clip((l+459*v+128)>>8);
+                                row[3*(x+k)+1]=clip((l-55*u-136*v+128)>>8);
+                                row[3*(x+k)+2]=clip((l+541*u+128)>>8);
+                            }
+                        }
+                        out.write(reinterpret_cast<const char*>(row.data()),row.size());
+                    }
+                    out.close();
+                    if(!out) throw std::runtime_error("Snapshot write failed");
+                    std::cout << "Saved pindi-snapshot.ppm (before HDMI conversion)\n";
+                    stop=1;
+                }
                 if (play) {
                     if (video.FourCC != NDIlib_FourCC_video_type_UYVY)
                         throw std::runtime_error("HDMI mode requires UYVY input");
