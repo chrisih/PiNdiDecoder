@@ -15,6 +15,12 @@
 #include <cstdlib>
 #include <unistd.h>
 #include "display.hpp"
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
 
 using Clock = std::chrono::steady_clock;
 static volatile std::sig_atomic_t stop = 0;
@@ -65,12 +71,73 @@ struct Diagnostics {
     }
 };
 void enable_hwdec(bool hardware);
+struct LatestFrame {
+    int w=0,h=0;
+    std::vector<uint8_t> pixels;
+};
+class Playback {
+    std::mutex mutex;
+    std::condition_variable cv;
+    LatestFrame pending;
+    bool ready=false, done=false;
+    std::thread worker;
+public:
+    std::atomic<uint64_t> shown{0}, replaced{0};
+    std::atomic<bool> failed{false};
+    Playback():worker([this]{
+        try {
+            std::unique_ptr<Display> display;
+            LatestFrame frame;
+            int w=0,h=0;
+            while(true) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock,[&]{return done||ready;});
+                    if(done) break;
+                    std::swap(frame,pending); ready=false;
+                }
+                if(!display || w!=frame.w || h!=frame.h) {
+                    display.reset(); w=frame.w; h=frame.h;
+                    display=std::make_unique<Display>(w,h);
+                }
+                display->show(frame.pixels.data(),w*2,w,h);
+                ++shown;
+            }
+        } catch(const std::exception& e) {
+            std::cerr<<"[display] "<<e.what()<<'\n'; failed=true;
+        }
+    }) {}
+    void submit(const NDIlib_video_frame_v2_t& v) {
+        if(v.FourCC!=NDIlib_FourCC_video_type_UYVY || !v.p_data ||
+           v.xres<=0 || v.yres<=0 || v.xres>8192 || v.yres>8192 ||
+           v.xres%2 || v.line_stride_in_bytes<v.xres*2)
+            throw std::runtime_error("Invalid UYVY frame");
+        std::lock_guard<std::mutex> lock(mutex);
+        if(ready) ++replaced;
+        pending.w=v.xres; pending.h=v.yres;
+        pending.pixels.resize(size_t(v.xres)*v.yres*2);
+        for(int y=0;y<v.yres;++y)
+            std::memcpy(pending.pixels.data()+size_t(y)*v.xres*2,
+                        v.p_data+size_t(y)*v.line_stride_in_bytes,size_t(v.xres)*2);
+        ready=true; cv.notify_one();
+    }
+    void clear() { std::lock_guard<std::mutex> lock(mutex); ready=false; }
+    ~Playback() {
+        { std::lock_guard<std::mutex> lock(mutex); done=true; }
+        cv.notify_one(); worker.join();
+    }
+};
 int main(int argc, char** argv) {
     bool diagnostics=false;
     if (argc>1 && std::string(argv[1])=="--diag") {
         diagnostics=true;
         for(int i=1;i<argc;++i) argv[i]=argv[i+1];
         --argc;
+    }
+    if(argc>1 && std::string(argv[1])=="--performance") {
+        enable_hwdec(true);
+        setenv("PINDI_BANDWIDTH","low",1);
+        argv[1]=const_cast<char*>("--play");
     }
     if (argc > 1 && (std::string(argv[1]) == "--hwdec" || std::string(argv[1]) == "--swtrace")) {
         enable_hwdec(std::string(argv[1]) == "--hwdec");
@@ -80,7 +147,7 @@ int main(int argc, char** argv) {
     const bool snapshot = argc == 3 && std::string(argv[1]) == "--snapshot";
     const bool play = argc == 3 && std::string(argv[1]) == "--play";
     if (argc != 2 && !play && !snapshot) {
-        std::cerr << "Usage: pindi [--diag] [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
+        std::cerr << "Usage: pindi --performance SOURCE | pindi [--diag] [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
     std::signal(SIGINT, interrupt);
@@ -94,7 +161,7 @@ int main(int argc, char** argv) {
     const bool list = std::string(argv[1]) == "--list";
     NDIlib_recv_instance_t receiver = nullptr;
     auto deadline = Clock::now() + std::chrono::seconds(5);
-    while (!stop && Clock::now() < deadline && !receiver) {
+    while (!stop && (play || Clock::now() < deadline) && !receiver) {
         NDIlib_find_wait_for_sources(finder, 250);
         uint32_t count = 0;
         const auto* sources = NDIlib_find_get_current_sources(finder, &count);
@@ -131,8 +198,8 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < count; ++i)
             std::cout << sources[i].p_ndi_name << '\n';
     }
-    NDIlib_find_destroy(finder);
     if (!receiver) {
+        NDIlib_find_destroy(finder);
         NDIlib_destroy();
         if (!list) std::cerr << "Source not found or receiver creation failed\n";
         return list ? 0 : 1;
@@ -144,11 +211,16 @@ int main(int argc, char** argv) {
     auto cpu = std::clock();
     uint64_t frames = 0, total = 0;
     bool error = false;
-    std::unique_ptr<Display> display;
+    std::unique_ptr<Playback> playback;
+    if(play) playback=std::make_unique<Playback>();
+    auto lastVideo=Clock::now();
+    auto lastReconnect=lastVideo;
+    uint64_t lastShown=0;
     while (!stop && (play || Clock::now() - start < std::chrono::seconds(60))) {
         NDIlib_video_frame_v2_t video{};
         auto type = NDIlib_recv_capture_v3(receiver, &video, nullptr, nullptr, 100);
         if (type == NDIlib_frame_type_video) {
+            lastVideo=Clock::now();
             if (total == 0)
                 std::cout << "Video: " << video.xres << 'x' << video.yres
                           << " rate " << video.frame_rate_N << '/' << video.frame_rate_D
@@ -179,12 +251,7 @@ int main(int argc, char** argv) {
                     std::cout << "Saved pindi-snapshot.ppm (before HDMI conversion)\n";
                     stop=1;
                 }
-                if (play) {
-                    if (video.FourCC != NDIlib_FourCC_video_type_UYVY)
-                        throw std::runtime_error("HDMI mode requires UYVY input");
-                    if (!display) display = std::make_unique<Display>(video.xres,video.yres);
-                    display->show(video.p_data,video.line_stride_in_bytes,video.xres,video.yres);
-                }
+                if (play) playback->submit(video);
                 ++frames; ++total;
             } catch (const std::exception& e) {
                 std::cerr << e.what() << '\n';
@@ -193,7 +260,27 @@ int main(int argc, char** argv) {
             NDIlib_recv_free_video_v2(receiver, &video);
             if (error) break;
         }
-        if (type == NDIlib_frame_type_error) { error = true; break; }
+        if(play && playback->failed) { error=true; break; }
+        if(play && (type==NDIlib_frame_type_error || Clock::now()-lastVideo>std::chrono::seconds(5))) {
+            if(Clock::now()-lastReconnect>=std::chrono::seconds(5)) {
+                playback->clear();
+                NDIlib_recv_connect(receiver,nullptr);
+                std::cout<<"[recv] reconnecting to source"<<std::endl;
+                while(!stop) {
+                    NDIlib_find_wait_for_sources(finder,250);
+                    uint32_t count=0;
+                    const auto* sources=NDIlib_find_get_current_sources(finder,&count);
+                    bool found=false;
+                    for(uint32_t i=0;i<count;++i) {
+                        if(std::string(argv[2])==sources[i].p_ndi_name) {
+                            NDIlib_recv_connect(receiver,&sources[i]); found=true; break;
+                        }
+                    }
+                    if(found) break;
+                }
+                lastReconnect=lastVideo=Clock::now();
+            }
+        } else if(type==NDIlib_frame_type_error) { error=true; break; }
         auto now = Clock::now();
         double elapsed = std::chrono::duration<double>(now - last).count();
         if (elapsed >= 1.0) {
@@ -203,6 +290,12 @@ int main(int argc, char** argv) {
             std::cout << "fps=" << frames / elapsed
                       << " cpu_pct=" << 100.0 * (current - cpu) / CLOCKS_PER_SEC / elapsed
                       << " sdk_video_drops=" << dropped.video_frames;
+            if(play) {
+                auto shown=playback->shown.load();
+                std::cout<<" display_fps="<<(shown-lastShown)/elapsed
+                         <<" latest_replaced="<<playback->replaced.load();
+                lastShown=shown;
+            }
             if(diagnostics) {
                 NDIlib_recv_queue_t queue{};
                 NDIlib_recv_get_queue(receiver,&queue);
@@ -217,6 +310,8 @@ int main(int argc, char** argv) {
             frames = 0; last = now; cpu = current;
         }
     }
+    playback.reset();
+    NDIlib_find_destroy(finder);
     NDIlib_recv_destroy(receiver);
     NDIlib_destroy();
     std::cout << "Total frames: " << total << '\n';
