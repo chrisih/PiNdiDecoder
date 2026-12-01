@@ -21,6 +21,11 @@ if ((wired)); then
 fi
 sudo apt-get update
 sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh libdrm2
+if [[ ${VERSION_CODENAME:-} == trixie ]]; then
+  sudo apt-get install -y libavcodec61 libavutil59
+else
+  echo "HX requires a compatible FFmpeg 7 runtime; Bookworm default FFmpeg is older."
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [[ -z $artifact ]]; then
@@ -64,5 +69,6 @@ if ((wired)); then
 fi
 echo "Installed. Run: pindi --list"
 echo "HDMI: sudo pindi --play SOURCE"
+echo "Experimental H264 hardware: sudo pindi --hwdec --play SOURCE"
 echo "Benchmark: pindi 'exact source name'"
 pindi --list
