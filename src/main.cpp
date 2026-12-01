@@ -71,15 +71,28 @@ struct Diagnostics {
     }
 };
 void enable_hwdec(bool hardware);
+// Own SDK frames until the display worker has finished reading their pixels.
 struct LatestFrame {
-    int w=0,h=0;
-    std::vector<uint8_t> pixels;
+    NDIlib_recv_instance_t receiver=nullptr;
+    NDIlib_video_frame_v2_t video{};
+    LatestFrame()=default;
+    LatestFrame(const LatestFrame&)=delete;
+    LatestFrame& operator=(const LatestFrame&)=delete;
+    void reset() {
+        if(receiver) NDIlib_recv_free_video_v2(receiver,&video);
+        receiver=nullptr; video={};
+    }
+    void swap(LatestFrame& other) noexcept {
+        std::swap(receiver,other.receiver);
+        std::swap(video,other.video);
+    }
+    ~LatestFrame(){reset();}
 };
 class Playback {
     std::mutex mutex;
     std::condition_variable cv;
     LatestFrame pending;
-    bool ready=false, done=false;
+    bool ready=false, done=false, busy=false;
 public:
     std::atomic<uint64_t> shown{0}, replaced{0};
     std::atomic<bool> failed{false};
@@ -89,44 +102,58 @@ public:
     Playback():worker([this]{
         try {
             std::unique_ptr<Display> display;
-            LatestFrame frame;
             int w=0,h=0;
             while(true) {
+                LatestFrame frame;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     cv.wait(lock,[&]{return done||ready;});
                     if(done) break;
-                    std::swap(frame,pending); ready=false;
+                    frame.swap(pending); ready=false; busy=true;
                 }
-                if(!display || w!=frame.w || h!=frame.h) {
-                    display.reset(); w=frame.w; h=frame.h;
+                auto& v=frame.video;
+                if(!display || w!=v.xres || h!=v.yres) {
+                    display.reset(); w=v.xres; h=v.yres;
                     display=std::make_unique<Display>(w,h);
                 }
-                display->show(frame.pixels.data(),w*2,w,h);
+                display->show(v.p_data,v.line_stride_in_bytes,w,h);
+                frame.reset();
                 ++shown;
+                { std::lock_guard<std::mutex> lock(mutex); busy=false; }
+                cv.notify_all();
             }
         } catch(const std::exception& e) {
             std::cerr<<"[display] "<<e.what()<<'\n'; failed=true;
+            { std::lock_guard<std::mutex> lock(mutex); busy=false; }
+            cv.notify_all();
         }
     }) {}
-    void submit(const NDIlib_video_frame_v2_t& v) {
+    void submit(NDIlib_recv_instance_t receiver, NDIlib_video_frame_v2_t& v) {
         if(v.FourCC!=NDIlib_FourCC_video_type_UYVY || !v.p_data ||
            v.xres<=0 || v.yres<=0 || v.xres>8192 || v.yres>8192 ||
            v.xres%2 || v.line_stride_in_bytes<v.xres*2)
             throw std::runtime_error("Invalid UYVY frame");
-        std::lock_guard<std::mutex> lock(mutex);
-        if(ready) ++replaced;
-        pending.w=v.xres; pending.h=v.yres;
-        pending.pixels.resize(size_t(v.xres)*v.yres*2);
-        for(int y=0;y<v.yres;++y)
-            std::memcpy(pending.pixels.data()+size_t(y)*v.xres*2,
-                        v.p_data+size_t(y)*v.line_stride_in_bytes,size_t(v.xres)*2);
-        ready=true; cv.notify_one();
+        LatestFrame discarded;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(ready) ++replaced;
+            discarded.swap(pending);
+            pending.receiver=receiver; pending.video=v;
+            v={}; // ownership transferred; caller must not free
+            ready=true;
+        }
+        cv.notify_one();
     }
-    void clear() { std::lock_guard<std::mutex> lock(mutex); ready=false; }
+    void clear() {
+        LatestFrame discarded;
+        std::unique_lock<std::mutex> lock(mutex);
+        discarded.swap(pending); ready=false;
+        discarded.reset();
+        cv.wait(lock,[&]{return !busy;});
+    }
     ~Playback() {
         { std::lock_guard<std::mutex> lock(mutex); done=true; }
-        cv.notify_one(); worker.join();
+        cv.notify_all(); worker.join();
     }
 };
 int main(int argc, char** argv) {
@@ -214,7 +241,7 @@ int main(int argc, char** argv) {
     uint64_t frames = 0, total = 0;
     bool error = false;
     std::unique_ptr<Playback> playback;
-    if(play) playback=std::make_unique<Playback>();
+    if(play) { playback=std::make_unique<Playback>(); std::cout<<"[display] SDK frame ownership transfer; no staging copy"<<std::endl; }
     auto lastVideo=Clock::now();
     auto lastReconnect=lastVideo;
     uint64_t lastShown=0;
@@ -253,13 +280,13 @@ int main(int argc, char** argv) {
                     std::cout << "Saved pindi-snapshot.ppm (before HDMI conversion)\n";
                     stop=1;
                 }
-                if (play) playback->submit(video);
+                if (play) playback->submit(receiver,video);
                 ++frames; ++total;
             } catch (const std::exception& e) {
                 std::cerr << e.what() << '\n';
                 error = true;
             }
-            NDIlib_recv_free_video_v2(receiver, &video);
+            if(video.p_data) NDIlib_recv_free_video_v2(receiver, &video);
             if (error) break;
         }
         if(play && playback->failed) { error=true; break; }
