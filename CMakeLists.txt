@@ -21,3 +21,6 @@ target_link_libraries(pindi PRIVATE PkgConfig::DRM)
 
 find_package(Threads REQUIRED)
 target_link_libraries(pindi PRIVATE Threads::Threads)
+
+set(PINDI_VERSION "local" CACHE STRING "Player build version")
+target_compile_definitions(pindi PRIVATE PINDI_VERSION="${PINDI_VERSION}")
