@@ -20,7 +20,7 @@ if ((wired)); then
   [[ $answer == y || $answer == Y ]] || exit 1
 fi
 sudo apt-get update
-sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh
+sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh libdrm2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [[ -z $artifact ]]; then
@@ -58,5 +58,6 @@ if ((wired)); then
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
 echo "Installed. Run: pindi --list"
+echo "HDMI: sudo pindi --play SOURCE"
 echo "Benchmark: pindi 'exact source name'"
 pindi --list
