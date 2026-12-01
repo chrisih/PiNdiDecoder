@@ -20,6 +20,7 @@ class Display {
     drmModeCrtc* saved=nullptr;
     struct Buffer { uint32_t handle=0, pitch=0, fb=0; uint64_t size=0; void* data=MAP_FAILED; } buffers[2];
     unsigned next=0;
+    uint32_t pixelFormat=DRM_FORMAT_UYVY;
     uint32_t width=0,height=0;
     bool modeset=false;
     static void require(bool ok,const char* msg) { if(!ok) throw std::runtime_error(msg); }
@@ -91,19 +92,22 @@ public:
             require(index<32,"Invalid CRTC index");
             auto* p=drmModeGetPlaneResources(fd);
             require(p!=nullptr,"No DRM planes");
+            for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY}) {
             for(uint32_t i=0;i<p->count_planes && !plane;++i){
                 auto* q=drmModeGetPlane(fd,p->planes[i]);
                 if(!q)continue;
-                if(q->possible_crtcs&(1u<<index))for(uint32_t j=0;j<q->count_formats;++j)if(q->formats[j]==DRM_FORMAT_UYVY){plane=q->plane_id;break;}
+                if(q->possible_crtcs&(1u<<index))for(uint32_t j=0;j<q->count_formats;++j)if(q->formats[j]==format){plane=q->plane_id;pixelFormat=format;break;}
                 drmModeFreePlane(q);
             }
+                        if(plane)break;
+            }
             drmModeFreePlaneResources(p);
-            require(plane!=0,"No UYVY overlay plane available");
+            require(plane!=0,"No packed YUV422 overlay plane available; inspect modetest -M vc4 -p");
             allocate(background,mode.hdisplay,mode.vdisplay,DRM_FORMAT_XRGB8888,32);
-            for(auto& b:buffers)allocate(b,w,h,DRM_FORMAT_UYVY,16);
+            for(auto& b:buffers)allocate(b,w,h,pixelFormat,16);
             require(drmModeSetCrtc(fd,crtc,background.fb,0,0,&connector,1,&mode)==0,"HDMI modeset failed");
             modeset=true;
-            std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<mode.vrefresh<<" Hz, UYVY plane "<<plane<<"\n";
+            std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<mode.vrefresh<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
         }catch(...){cleanup();throw;}
     }
     ~Display(){cleanup();}
@@ -112,7 +116,16 @@ public:
     void show(const uint8_t* data,int stride,uint32_t w,uint32_t h){
         require(data && w==width && h==height && stride>=int(w*2),"Video format/size changed or invalid stride");
         auto& b=buffers[next];
-        for(uint32_t y=0;y<h;++y)std::memcpy(static_cast<uint8_t*>(b.data)+y*b.pitch,data+y*stride,w*2);
+        for(uint32_t y=0;y<h;++y){
+            auto* dst=static_cast<uint8_t*>(b.data)+y*b.pitch;
+            const auto* src=data+y*stride;
+            if(pixelFormat==DRM_FORMAT_UYVY)std::memcpy(dst,src,w*2);
+            else for(uint32_t x=0;x<w*2;x+=4){
+                if(pixelFormat==DRM_FORMAT_YUYV){dst[x]=src[x+1];dst[x+1]=src[x];dst[x+2]=src[x+3];dst[x+3]=src[x+2];}
+                else if(pixelFormat==DRM_FORMAT_YVYU){dst[x]=src[x+1];dst[x+1]=src[x+2];dst[x+2]=src[x+3];dst[x+3]=src[x];}
+                else {dst[x]=src[x+2];dst[x+1]=src[x+1];dst[x+2]=src[x];dst[x+3]=src[x+3];}
+            }
+        }
         require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,0,0,w<<16,h<<16)==0,"UYVY plane update failed");
         drmVBlank v{};v.request.type=DRM_VBLANK_RELATIVE;v.request.sequence=1;
         require(drmWaitVBlank(fd,&v)==0,"Vblank wait failed");
