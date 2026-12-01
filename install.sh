@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=chrisih/PiNdiDecoder
+wired=0
+artifact=""
+while (($#)); do
+  case "$1" in
+    --wired-only) wired=1; shift ;;
+    --artifact) artifact="$(realpath "$2")"; shift 2 ;;
+    *) echo "Usage: bash install.sh [--wired-only] [--artifact FILE]"; exit 2 ;;
+  esac
+done
+[[ $(id -u) != 0 ]] || { echo "Run as normal user (sudo is used when needed)."; exit 1; }
+[[ $(dpkg --print-architecture) == arm64 ]] || { echo "64-bit Raspberry Pi OS required"; exit 1; }
+. /etc/os-release
+[[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
+if ((wired)); then
+  ip -4 route show default | grep -q 'dev eth0' || { echo "Connect Ethernet (eth0) before disabling radios."; exit 1; }
+  read -r -p "Disable Wi-Fi and Bluetooth after reboot? [y/N] " answer
+  [[ $answer == y || $answer == Y ]] || exit 1
+fi
+sudo apt-get update
+sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [[ -z $artifact ]]; then
+  gh auth status || { echo "Run gh auth login, then retry, or use --artifact FILE."; exit 1; }
+  run=$(gh run list -R "$repo" -w pi3-build.yml -b main -s success -L 1 --json databaseId --jq '.[0].databaseId')
+  [[ $run =~ ^[0-9]+$ ]] || { echo "No successful build found"; exit 1; }
+  gh run download "$run" -R "$repo" -n pindi-pi3b-arm64-bookworm -D "$tmp"
+  artifact="$tmp/pindi-pi3b-arm64-bookworm.tar.gz"
+fi
+mkdir "$tmp/player"
+tar -xzf "$artifact" -C "$tmp/player"
+test -f "$tmp/player/pindi"
+cd "$tmp"
+curl -fL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz -o sdk.tar.gz
+tar -xzf sdk.tar.gz
+echo "Review and accept the NDI SDK license in the official installer."
+bash ./Install_NDI_SDK_v6_Linux.sh
+lib="$tmp/NDI SDK for Linux/lib/aarch64-rpi4-linux-gnueabi"
+test -d "$lib"
+sudo install -d /usr/local/lib
+sudo cp -a "$lib"/libndi.so* /usr/local/lib/
+sudo ldconfig
+sudo systemctl enable --now avahi-daemon
+sudo install -m755 "$tmp/player/pindi" /usr/local/bin/pindi
+deps=$(ldd /usr/local/bin/pindi)
+echo "$deps"
+if grep -q 'not found' <<< "$deps"; then echo "Missing runtime dependencies"; exit 1; fi
+if ((wired)); then
+  cfg=/boot/firmware/config.txt
+  test -f "$cfg"
+  sudo cp -an "$cfg" "$cfg.pindi-backup"
+  if ! grep -q '^# BEGIN PiNdiDecoder radios$' "$cfg"; then
+    printf '\n[all]\n# BEGIN PiNdiDecoder radios\ndtoverlay=disable-wifi\ndtoverlay=disable-bt\n# END PiNdiDecoder radios\n' | sudo tee -a "$cfg" >/dev/null
+  fi
+  echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
+fi
+echo "Installed. Run: pindi --list"
+echo "Benchmark: pindi 'exact source name'"
+pindi --list
