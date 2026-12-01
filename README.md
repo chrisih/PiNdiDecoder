@@ -23,3 +23,6 @@ Use wired LAN and configure the source for 1080p30. CPU percentage uses 100% per
 - [ ] Direct DRM/KMS video output with bounded buffering.
 - [ ] Automatic reconnect and systemd service.
 - [ ] Web source selection.
+
+## GitHub Actions: Pi 3B ARM64
+The workflow targets Raspberry Pi OS Lite 64-bit Bookworm, using Debian Bookworm ARM64 and Cortex-A53 flags (-O3, LTO). Set Settings > Secrets and variables > Actions > Variables > NDI_SDK_URL to an authorized tar archive containing the extracted SDK headers and compatible ARM64 shared library. Self-extracting installers must be unpacked first. Use a trusted SDK source and verify its license and Pi 3 compatibility. The artifact contains the executable and README, not the SDK runtime. Install the matching NDI runtime on the Pi separately. Download the artifact from Actions, unpack it and run ./pindi --list. A successful CI build does not verify playback performance or runtime CPU compatibility.
