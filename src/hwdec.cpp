@@ -54,43 +54,73 @@ Counts sends, receives;
 unsigned flushes=0, nullPackets=0;
 auto lastReport=Clock::now();
 bool trace=false;
+bool forceHardware=false;
+Clock::time_point lastSend{};
+long long maxGapUs=0;
+using OptGet = int (*)(void*,const char*,int,int64_t*);
+std::atomic<OptGet> optGet{nullptr};
 void report(bool sending, int r, Clock::time_point start, bool nullPacket=false) {
     if (!trace) return;
     auto now=Clock::now();
     auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-start).count();
     std::lock_guard<std::mutex> lock(statsMutex);
     (sending?sends:receives).add(r,us);
+    if (sending) {
+        if (lastSend != Clock::time_point{}) {
+            auto gap=std::chrono::duration_cast<std::chrono::microseconds>(start-lastSend).count();
+            if (gap>maxGapUs) maxGapUs=gap;
+        }
+        lastSend=start;
+    }
     if (nullPacket) ++nullPackets;
     if (now-lastReport<std::chrono::seconds(1)) return;
-    std::fprintf(stderr,"[hwdec stats] send ok=%u again=%u eof=%u err=%u last=%d slow=%u max_ms=%.1f null=%u | recv ok=%u again=%u eof=%u err=%u last=%d slow=%u max_ms=%.1f | flush=%u\n",
+    std::fprintf(stderr,"[hwdec stats] send ok=%u again=%u eof=%u err=%u last=%d slow=%u max_ms=%.1f null=%u | recv ok=%u again=%u eof=%u err=%u last=%d slow=%u max_ms=%.1f | flush=%u gap_ms=%.1f\n",
         sends.ok,sends.again,sends.eof,sends.error,sends.lastError,sends.slow,sends.maxUs/1000.0,nullPackets,
-        receives.ok,receives.again,receives.eof,receives.error,receives.lastError,receives.slow,receives.maxUs/1000.0,flushes);
-    sends={}; receives={}; flushes=0; nullPackets=0; lastReport=now;
+        receives.ok,receives.again,receives.eof,receives.error,receives.lastError,receives.slow,receives.maxUs/1000.0,flushes,maxGapUs/1000.0);
+    sends={}; receives={}; flushes=0; nullPackets=0; maxGapUs=0; lastReport=now;
 }
 int openCodec(AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
     auto fn=originalOpen.load();
     if (codec && codec==selectedHardware.load()) {
         auto set=dictSet.load();
-        if (set && options) {
-            for (auto key : {"num_output_buffers","num_capture_buffers"}) {
-                const char* env=std::getenv(std::strcmp(key,"num_output_buffers")==0?"PINDI_HW_OUTPUT_BUFFERS":"PINDI_HW_CAPTURE_BUFFERS");
-                if (!env) continue;
-                char* end=nullptr;
-                long n=std::strtol(env,&end,10);
-                if (*env && !*end && n>=4 && n<=64) {
-                    int r=set(options,key,env,0);
-                    std::fprintf(stderr,"[hwdec] option %s=%s result=%d\n",key,env,r);
-                } else std::fprintf(stderr,"[hwdec] invalid buffer count for %s (4..64)\n",key);
-            }
-        } else if (std::getenv("PINDI_HW_OUTPUT_BUFFERS") || std::getenv("PINDI_HW_CAPTURE_BUFFERS")) {
-            std::fprintf(stderr,"[hwdec] options unavailable; buffer override skipped\n");
+        AVDictionary* local=nullptr;
+        auto opts=options?options:&local;
+        auto get=optGet.load();
+        const char* keys[]={"num_output_buffers","num_capture_buffers"};
+        for (auto key:keys) {
+            const char* env=std::getenv(std::strcmp(key,"num_output_buffers")==0?"PINDI_HW_OUTPUT_BUFFERS":"PINDI_HW_CAPTURE_BUFFERS");
+            if (!env) continue;
+            char* end=nullptr;
+            long n=std::strtol(env,&end,10);
+            if (set && *env && !*end && n>=4 && n<=64) {
+                int r=set(opts,key,env,0);
+                std::fprintf(stderr,"[hwdec] option %s=%s result=%d\n",key,env,r);
+            } else std::fprintf(stderr,"[hwdec] cannot set %s (requires av_dict_set and count 4..64)\n",key);
         }
-        int r=fn(ctx,codec,options);
+        int r=fn(ctx,codec,opts);
         std::fprintf(stderr,"[hwdec] avcodec_open2 result=%d\n",r);
-        if (r>=0) activeContext.store(ctx);
+        if (r>=0) {
+            activeContext.store(ctx);
+            for (auto key:keys) {
+                int64_t value=0;
+                int status=get?get(ctx,key,1,&value):-1;
+                std::fprintf(stderr,"[hwdec] effective %s=%lld status=%d\n",key,static_cast<long long>(value),status);
+            }
+        }
+        if (local) {
+            using Free=void (*)(AVDictionary**);
+            auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
+            if (lib) {
+                auto freeDict=reinterpret_cast<Free>(dlsym(lib,"av_dict_free"));
+                if (freeDict) freeDict(&local);
+                dlclose(lib);
+            }
+        }
         return r;
     }
-    return fn(ctx,codec,options);
+    int r=fn(ctx,codec,options);
+    if (trace && r>=0) activeContext.store(ctx);
+    return r;
 }
 int sendPacket(AVCodecContext* ctx,const AVPacket* packet) {
     auto start=Clock::now();
@@ -126,20 +156,21 @@ const AVCodec* hardware() {
     return codec;
 }
 const AVCodec* byId(int id) {
-    if (id == h264Id) if (auto c = hardware()) return c;
+    if (forceHardware && id == h264Id) if (auto c = hardware()) return c;
     auto fn = originalId.load();
     return fn ? fn(id) : nullptr;
 }
 const AVCodec* byName(const char* name) {
-    if (name && std::strcmp(name, "h264") == 0) if (auto c = hardware()) return c;
+    if (forceHardware && name && std::strcmp(name, "h264") == 0) if (auto c = hardware()) return c;
     auto fn = originalName.load();
     return fn ? fn(name) : nullptr;
 }
 }
-void enable_hwdec() {
+void enable_hwdec(bool hardware) {
+    forceHardware=hardware;
     trace=std::getenv("PINDI_HW_TRACE") && std::strcmp(std::getenv("PINDI_HW_TRACE"),"1")==0;
     enabled.store(true);
-    std::fprintf(stderr, "[hwdec] experimental H264 lookup override enabled\n");
+    std::fprintf(stderr, "[hwdec] %s mode enabled\n",hardware?"experimental H264 lookup override":"software trace");
 }
 extern "C" void* dlsym(void* handle, const char* name) noexcept {
     auto lookup = realLookup();
@@ -147,7 +178,12 @@ extern "C" void* dlsym(void* handle, const char* name) noexcept {
     if (!enabled.load() || !result) return result;
     if (std::strcmp(name,"avcodec_open2")==0) {
         originalOpen.store(reinterpret_cast<Open>(result));
-        dictSet.store(reinterpret_cast<DictSet>(lookup(handle,"av_dict_set")));
+        auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
+        if (lib) {
+            dictSet.store(reinterpret_cast<DictSet>(lookup(lib,"av_dict_set")));
+            optGet.store(reinterpret_cast<OptGet>(lookup(lib,"av_opt_get_int")));
+            dlclose(lib);
+        }
         return reinterpret_cast<void*>(&openCodec);
     }
     if (std::strcmp(name,"avcodec_send_packet")==0) {
