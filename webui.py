@@ -50,6 +50,7 @@ def update_player():
     base="https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
     name="pindi-pi3b-arm64-bookworm.tar.gz"
     target=Path("/usr/local/bin/pindi")
+    ui=Path("/usr/local/bin/pindi-webui")
     with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:
         d=Path(directory)
         def download(filename,limit):
@@ -66,6 +67,10 @@ def update_player():
             member=next(m for m in tar.getmembers() if m.name in ("./pindi","pindi") and m.isfile())
             if member.size>32*1024*1024: raise ValueError("Binary too large")
             binary=tar.extractfile(member).read()
+            member=next(m for m in tar.getmembers() if m.name in ("./webui.py","webui.py") and m.isfile())
+            if member.size>1024*1024: raise ValueError("Web UI too large")
+            ui_data=tar.extractfile(member).read()
+            compile(ui_data,str(ui),"exec")
         if binary[:6]!=bytes([127,69,76,70,2,1]) or binary[18:20]!=bytes([183,0]):
             raise ValueError("Not an ARM64 ELF binary")
         candidate=d/"pindi"
@@ -73,11 +78,16 @@ def update_player():
         candidate.chmod(0o755)
         deps=subprocess.run(["ldd",str(candidate)],capture_output=True,text=True,timeout=10)
         if deps.returncode or "not found" in deps.stdout: raise ValueError("Missing dependencies")
+        ui_candidate=d/"webui"
+        ui_candidate.write_bytes(ui_data)
+        ui_candidate.chmod(0o755)
+        shutil.copy2(ui,d/"ui-backup")
         running=player is not None and player.poll() is None
         shutil.copy2(target,d/"backup")
         stop_player()
         try:
             os.replace(candidate,target)
+            os.replace(ui_candidate,ui)
             if running:
                 start_player(state["source"],state["profile"])
                 time.sleep(2)
@@ -85,10 +95,11 @@ def update_player():
         except Exception:
             stop_player()
             os.replace(d/"backup",target)
+            os.replace(d/"ui-backup",ui)
             if running: start_player(state["source"],state["profile"])
             raise
         (ROOT/"installed-sha256").write_text(checksum)
-        return player_version(target)
+        return player_version(target), running
 class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         import base64
@@ -156,17 +167,22 @@ class Handler(BaseHTTPRequestHandler):
                 if action=="stop": stop_player()
                 elif action=="update":
                     before=player_version()
-                    after=update_player()
+                    after,running=update_player()
                     message="Update installiert" if before!=after else "Version unverändert (erneut installiert)"
-                    self.reply(200,html.escape(message+": "+before+" → "+after)+' <a href="/">Zurück</a>'); return
+                    if running:
+                        (ROOT/"resume-after-update").write_text("1")
+                    self.reply(200,html.escape(message+": "+before+" → "+after)+'<p>Webinterface startet neu. <a href="/">Neu laden</a></p>')
+                    self.wfile.flush()
+                    subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
+                    return
                 elif action=="start":
                     source=form["source"][0].strip()
                     profile=form["profile"][0]
                     if not source or len(source)>512 or profile not in profiles: raise ValueError()
                     start_player(source,profile)
                 else: raise ValueError()
-        except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError):
-            self.reply(400,"Invalid request"); return
+        except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError,SyntaxError) as e:
+            self.reply(400,html.escape("Fehler: "+str(e))+' <a href="/">Zurück</a>'); return
         self.send_response(303)
         self.send_header("Location","/")
         self.end_headers()
@@ -179,7 +195,12 @@ def shutdown(signum,frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM,shutdown)
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
-try: server.serve_forever()
+try:
+    resume=ROOT/"resume-after-update"
+    if resume.exists():
+        resume.unlink()
+        if state["source"]: start_player(state["source"],state["profile"])
+    server.serve_forever()
 except KeyboardInterrupt: pass
 finally:
     server.server_close()
