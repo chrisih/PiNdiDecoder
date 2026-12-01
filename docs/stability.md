@@ -10,3 +10,5 @@ It is intentionally not installed or enabled yet: the existing web controller st
 Next: add launcher tests and CI checks; migrate web controls and installer together, ensuring only one player owns DRM. Verify update behavior before merging. No hardware tests performed; production Pi untouched.
 
 Phases 2–6 remain open: frame watchdog/reconnect, dashboard, persistent rollback, 24/7 hardening and endurance plan, native 1080p30/adaptive profiles.
+
+2026-12-01: ARM64 PR build 43 passed at 15b51475. Added four launcher unit tests covering profile flags, invalid selections, argument/environment forwarding and malformed JSON; added separate Python/shell CI workflow. New CI result pending. Installer and web controller migration remain next; do not enable the standalone service alongside the old controller.
