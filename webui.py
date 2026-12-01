@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from pathlib import Path
 import html
+import urllib.request, tempfile, hashlib, tarfile, shutil
 
 ROOT=Path("/var/lib/pindi")
 ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -36,6 +37,48 @@ def start_player(source,profile):
     tmp=ROOT/"selection.tmp"
     tmp.write_text(json.dumps(state))
     tmp.replace(ROOT/"selection.json")
+def update_player():
+    base="https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
+    name="pindi-pi3b-arm64-bookworm.tar.gz"
+    target=Path("/usr/local/bin/pindi")
+    with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:
+        d=Path(directory)
+        def download(filename,limit):
+            with urllib.request.urlopen(base+filename,timeout=30) as response:
+                data=response.read(limit+1)
+            if len(data)>limit: raise ValueError("Download too large")
+            return data
+        archive=download(name,32*1024*1024)
+        checksum=download(name+".sha256",4096).decode().split()[0]
+        if hashlib.sha256(archive).hexdigest()!=checksum:
+            raise ValueError("Checksum mismatch")
+        (d/"archive").write_bytes(archive)
+        with tarfile.open(d/"archive","r:gz") as tar:
+            member=next(m for m in tar.getmembers() if m.name in ("./pindi","pindi") and m.isfile())
+            if member.size>32*1024*1024: raise ValueError("Binary too large")
+            binary=tar.extractfile(member).read()
+        if binary[:6]!=bytes([127,69,76,70,2,1]) or binary[18:20]!=bytes([183,0]):
+            raise ValueError("Not an ARM64 ELF binary")
+        candidate=d/"pindi"
+        candidate.write_bytes(binary)
+        candidate.chmod(0o755)
+        deps=subprocess.run(["ldd",str(candidate)],capture_output=True,text=True,timeout=10)
+        if deps.returncode or "not found" in deps.stdout: raise ValueError("Missing dependencies")
+        running=player is not None and player.poll() is None
+        shutil.copy2(target,d/"backup")
+        stop_player()
+        try:
+            os.replace(candidate,target)
+            if running:
+                start_player(state["source"],state["profile"])
+                time.sleep(2)
+                if player.poll() is not None: raise ValueError("New player exited")
+        except Exception:
+            stop_player()
+            os.replace(d/"backup",target)
+            if running: start_player(state["source"],state["profile"])
+            raise
+        (ROOT/"installed-sha256").write_text(checksum)
 class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         import base64
@@ -68,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
             status="Aktiv" if player and player.poll() is None else "Gestoppt"
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button></form></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         if not self.authorized(): return
         try:
@@ -79,13 +122,14 @@ class Handler(BaseHTTPRequestHandler):
             action=form.get("action",[""])[0]
             with lock:
                 if action=="stop": stop_player()
+                elif action=="update": update_player()
                 elif action=="start":
                     source=form["source"][0].strip()
                     profile=form["profile"][0]
                     if not source or len(source)>512 or profile not in profiles: raise ValueError()
                     start_player(source,profile)
                 else: raise ValueError()
-        except (ValueError,KeyError,OSError):
+        except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError):
             self.reply(400,"Invalid request"); return
         self.send_response(303)
         self.send_header("Location","/")
