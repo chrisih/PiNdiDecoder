@@ -156,7 +156,14 @@ public:
         cv.notify_all(); worker.join();
     }
 };
+#ifndef PINDI_VERSION
+#define PINDI_VERSION "local"
+#endif
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--version") {
+        std::cout << PINDI_VERSION << '\n';
+        return 0;
+    }
     bool diagnostics=false;
     if (argc>1 && std::string(argv[1])=="--diag") {
         diagnostics=true;
