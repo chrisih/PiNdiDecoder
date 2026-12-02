@@ -2,12 +2,16 @@
 set -euo pipefail
 repo=chrisih/PiNdiDecoder
 wired=0
+ram_logs=0
+hw_watchdog=0
 artifact=""
 while (($#)); do
   case "$1" in
+    --ram-logs) ram_logs=1; shift ;;
+    --hardware-watchdog) hw_watchdog=1; shift ;;
     --wired-only) wired=1; shift ;;
     --artifact) artifact="$(realpath "$2")"; shift 2 ;;
-    *) echo "Usage: bash install.sh [--wired-only] [--artifact FILE]"; exit 2 ;;
+    *) echo "Usage: bash install.sh [--wired-only] [--ram-logs] [--hardware-watchdog] [--artifact FILE]"; exit 2 ;;
   esac
 done
 [[ $(id -u) != 0 ]] || { echo "Run as normal user (sudo is used when needed)."; exit 1; }
@@ -83,6 +87,20 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 UNIT
+if ((ram_logs)); then
+  sudo install -d /etc/systemd/journald.conf.d
+  printf "[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n" | sudo tee /etc/systemd/journald.conf.d/90-pindi.conf >/dev/null
+  sudo systemctl restart systemd-journald
+fi
+if ((hw_watchdog)); then
+  if [[ ! -c /dev/watchdog0 ]]; then
+    echo "Hardware watchdog unavailable; not enabling."
+  else
+    sudo install -d /etc/systemd/system.conf.d
+    printf "[Manager]\nRuntimeWatchdogSec=30s\n" | sudo tee /etc/systemd/system.conf.d/90-pindi-watchdog.conf >/dev/null
+    echo "Hardware watchdog configuration takes effect after reboot."
+  fi
+fi
 sudo systemctl daemon-reload
 if sudo systemctl is-active --quiet pindi-webui; then
   sudo systemctl restart pindi-webui
