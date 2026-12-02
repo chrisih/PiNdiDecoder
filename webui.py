@@ -97,6 +97,51 @@ def player_version(path="/usr/local/bin/pindi"):
     except (OSError,subprocess.SubprocessError):
         pass
     return "Unbekannt (älterer Build)"
+BACKUP=ROOT/"rollback.tar"
+TARGET=Path("/usr/local/bin/pindi")
+UI=Path("/usr/local/bin/pindi-webui")
+def save_backup():
+    fd,tmp=tempfile.mkstemp(dir=ROOT)
+    try:
+        with os.fdopen(fd,"wb") as out:
+            with tarfile.open(fileobj=out,mode="w") as tar:
+                tar.add(TARGET,arcname="pindi",recursive=False)
+                tar.add(UI,arcname="webui.py",recursive=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp,BACKUP)
+        fd_dir=os.open(ROOT,os.O_DIRECTORY)
+        try: os.fsync(fd_dir)
+        finally: os.close(fd_dir)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+def restore_backup():
+    running=active()
+    with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:
+        d=Path(directory)
+        with tarfile.open(BACKUP,"r") as tar:
+            for name in ("pindi","webui.py"):
+                member=tar.getmember(name)
+                if not member.isfile() or member.size>32*1024*1024:
+                    raise ValueError("Invalid backup")
+                (d/name).write_bytes(tar.extractfile(member).read())
+                (d/name).chmod(0o755)
+        compile((d/"webui.py").read_bytes(),str(UI),"exec")
+        subprocess.run([str(d/"pindi"),"--version"],check=True,timeout=5,capture_output=True)
+        stop_player()
+        shutil.copy2(TARGET,d/"current-player")
+        shutil.copy2(UI,d/"current-ui")
+        try:
+            os.replace(d/"pindi",TARGET)
+            os.replace(d/"webui.py",UI)
+            if running: start_player(state["source"],state["profile"])
+        except Exception:
+            os.replace(d/"current-player",TARGET)
+            os.replace(d/"current-ui",UI)
+            if running: start_player(state["source"],state["profile"])
+            raise
+    (ROOT/"installed-sha256").unlink(missing_ok=True)
+    return player_version()
 def update_player():
     base="https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
     name="pindi-pi3b-arm64-bookworm.tar.gz"
@@ -132,6 +177,10 @@ def update_player():
         ui_candidate=d/"webui"
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
+        if candidate.read_bytes()==target.read_bytes() and ui_data==ui.read_bytes():
+            return player_version(target),active()
+        subprocess.run([str(candidate),"--version"],check=True,timeout=5,capture_output=True)
+        save_backup()
         shutil.copy2(ui,d/"ui-backup")
         running=active()
         shutil.copy2(target,d/"backup")
@@ -141,8 +190,12 @@ def update_player():
             os.replace(ui_candidate,ui)
             if running:
                 start_player(state["source"],state["profile"])
-                time.sleep(2)
-                if not active(): raise ValueError("New player exited")
+                pid=ctl("show",SERVICE,"-p","MainPID","--value").stdout.strip()
+                if not pid or pid=="0": raise ValueError("New player did not start")
+                for _ in range(6):
+                    time.sleep(2)
+                    if not active() or ctl("show",SERVICE,"-p","MainPID","--value").stdout.strip()!=pid:
+                        raise ValueError("New player exited or restarted")
         except Exception:
             stop_player()
             os.replace(d/"backup",target)
@@ -192,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
             status="Aktiv" if active() else "Gestoppt"
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
@@ -223,6 +276,12 @@ class Handler(BaseHTTPRequestHandler):
                 if action=="stop":
                     ctl("disable",SERVICE)
                     stop_player()
+                elif action=="rollback":
+                    after=restore_backup()
+                    self.reply(200,html.escape("Wiederhergestellt: "+after)+' <a href="/">Neu laden</a>')
+                    self.wfile.flush()
+                    ctl("--no-block","restart","pindi-webui.service")
+                    return
                 elif action=="update":
                     before=player_version()
                     after,running=update_player()
