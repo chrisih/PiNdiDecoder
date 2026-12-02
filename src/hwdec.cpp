@@ -10,6 +10,9 @@
 #include <chrono>
 #include <mutex>
 #include <cstdint>
+#include <time.h>
+#include <sys/resource.h>
+#include <climits>
 
 namespace {
 struct AVCodec;
@@ -20,7 +23,8 @@ std::atomic<bool> enabled{false};
 std::atomic<ById> originalId{nullptr};
 std::atomic<ByName> originalName{nullptr};
 struct AVCodecContext;
-struct AVPacket;
+// Public AVPacket prefix in FFmpeg 7 (libavcodec ABI 61).
+struct AVPacket { void* buf; int64_t pts,dts; uint8_t* data; int size; int stream_index; int flags; };
 struct AVFrame;
 struct AVDictionary;
 using Open = int (*)(AVCodecContext*, const AVCodec*, AVDictionary**);
@@ -54,6 +58,11 @@ Counts sends, receives;
 unsigned flushes=0, nullPackets=0;
 auto lastReport=Clock::now();
 bool trace=false;
+bool packetTrace=false;
+std::atomic<bool> packetAbiOk{false};
+thread_local Clock::time_point previousEnd{};
+thread_local long long previousCpu=0;
+long long threadCpuUs() { timespec t{}; if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)) return 0; return t.tv_sec*1000000LL+t.tv_nsec/1000; }
 bool forceHardware=false;
 Clock::time_point lastSend{};
 long long maxGapUs=0;
@@ -154,13 +163,26 @@ int openCodec(AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
 }
 int sendPacket(AVCodecContext* ctx,const AVPacket* packet) {
     auto start=Clock::now();
+    bool detail=packetTrace && packetAbiOk.load() && ctx==activeContext.load();
+    auto cpu=detail?threadCpuUs():0;
+    auto gap=previousEnd==Clock::time_point{}?0:std::chrono::duration_cast<std::chrono::microseconds>(start-previousEnd).count();
+    int size=detail && packet?packet->size:0;
+    int flags=detail && packet?packet->flags:0;
+    int64_t pts=detail && packet?packet->pts:INT64_MIN, dts=detail && packet?packet->dts:INT64_MIN;
     int r=originalSend.load()(ctx,packet);
+    if(detail) {
+        auto end=Clock::now(); auto endCpu=threadCpuUs();
+        std::fprintf(stderr,"[packet] size=%d key=%d pts=%lld dts=%lld gap_us=%lld gap_cpu_us=%lld send_us=%lld send_cpu_us=%lld rc=%d null=%d\n",size,flags&1,(long long)pts,(long long)dts,(long long)gap,previousEnd==Clock::time_point{}?0LL:cpu-previousCpu,(long long)std::chrono::duration_cast<std::chrono::microseconds>(end-start).count(),endCpu-cpu,r,!packet);
+        previousEnd=Clock::now(); previousCpu=threadCpuUs();
+    }
     if (ctx==activeContext.load()) report(true,r,start,!packet);
     return r;
 }
 int receiveFrame(AVCodecContext* ctx,AVFrame* frame) {
     auto start=Clock::now();
+    auto cpu=packetTrace?threadCpuUs():0;
     int r=originalReceive.load()(ctx,frame);
+    if(packetTrace && packetAbiOk.load() && ctx==activeContext.load()) std::fprintf(stderr,"[frame] rc=%d recv_us=%lld cpu_us=%lld\n",r,(long long)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count(),threadCpuUs()-cpu);
     if (ctx==activeContext.load()) report(false,r,start);
     return r;
 }
@@ -199,6 +221,7 @@ const AVCodec* byName(const char* name) {
 void enable_hwdec(bool hardware) {
     forceHardware=hardware;
     trace=std::getenv("PINDI_HW_TRACE") && std::strcmp(std::getenv("PINDI_HW_TRACE"),"1")==0;
+    packetTrace=std::getenv("PINDI_PACKET_TRACE") && std::strcmp(std::getenv("PINDI_PACKET_TRACE"),"1")==0;
     enabled.store(true);
     std::fprintf(stderr, "[hwdec] %s mode enabled\n",hardware?"experimental H264 lookup override":"software trace");
 }
@@ -217,6 +240,12 @@ extern "C" void* dlsym(void* handle, const char* name) noexcept {
         return reinterpret_cast<void*>(&openCodec);
     }
     if (std::strcmp(name,"avcodec_send_packet")==0) {
+        if(packetTrace) {
+            using Version=unsigned (*)();
+            auto version=reinterpret_cast<Version>(lookup(handle,"avcodec_version"));
+            packetAbiOk.store(version && (version()>>16)==61);
+            std::fprintf(stderr,"[packet] FFmpeg ABI 61 verified=%d\n",int(packetAbiOk.load()));
+        }
         originalSend.store(reinterpret_cast<Send>(result));
         return reinterpret_cast<void*>(&sendPacket);
     }
