@@ -135,12 +135,27 @@ def update_player():
                 service("start")
                 time.sleep(2)
                 if not player_running(): raise ValueError("New player exited")
-        except Exception:
-            service("stop")
+        except Exception as update_error:
+            recovery_errors=[]
+            def recover(action, *args, **kwargs):
+                try:
+                    action(*args, **kwargs)
+                except Exception as exc:
+                    recovery_errors.append(str(exc))
+            # A failed stop must not prevent restoring the on-disk bundle.
+            recover(service,"stop")
             for path,data,mode in backups:
-                replace_file(path,data,mode)
-            subprocess.run(["systemctl","daemon-reload"],check=True,timeout=20)
-            restore_player_state(running, enabled)
+                recover(replace_file,path,data,mode)
+            recover(subprocess.run,["systemctl","daemon-reload"],check=True,timeout=20)
+            recover(service,"enable" if enabled else "disable")
+            # Restart rather than start: a failed stop may have left the
+            # candidate process alive. Do not start a partially restored bundle.
+            if not recovery_errors:
+                recover(service,"restart" if running else "stop")
+            elif running:
+                recover(service,"stop")
+            if recovery_errors:
+                raise RuntimeError("Update failed; rollback incomplete: "+"; ".join(recovery_errors)) from update_error
             raise
         (ROOT/"installed-sha256").write_text(checksum)
         return player_version(target), running
