@@ -26,6 +26,34 @@ using Clock = std::chrono::steady_clock;
 static volatile std::sig_atomic_t stop = 0;
 static void interrupt(int) { stop = 1; }
 
+class LoopWatchdog {
+    std::atomic<Clock::duration::rep> heartbeat{Clock::now().time_since_epoch().count()};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done=false;
+    std::thread worker;
+public:
+    explicit LoopWatchdog(bool enabled) {
+        if(enabled) worker=std::thread([this]{
+            std::unique_lock<std::mutex> lock(mutex);
+            while(!cv.wait_for(lock,std::chrono::seconds(1),[&]{return done;})) {
+                auto age=Clock::now().time_since_epoch()-Clock::duration(heartbeat.load());
+                if(age>std::chrono::seconds(20)) {
+                    const char msg[]="[watchdog] main loop stalled\n";
+                    (void)::write(STDERR_FILENO,msg,sizeof(msg)-1);
+                    std::_Exit(1);
+                }
+            }
+        });
+    }
+    void tick(){heartbeat=Clock::now().time_since_epoch().count();}
+    ~LoopWatchdog(){
+        {std::lock_guard<std::mutex> lock(mutex);done=true;}
+        cv.notify_all();
+        if(worker.joinable()) worker.join();
+    }
+};
+
 struct Diagnostics {
     std::string iface="eth0";
     std::map<std::string,uint64_t> previous;
@@ -189,6 +217,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage: pindi --performance SOURCE | pindi [--diag] [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
+    LoopWatchdog watchdog(play);
     std::signal(SIGINT, interrupt);
     std::signal(SIGTERM, interrupt);
     if (!NDIlib_initialize()) {
@@ -201,6 +230,7 @@ int main(int argc, char** argv) {
     NDIlib_recv_instance_t receiver = nullptr;
     auto deadline = Clock::now() + std::chrono::seconds(5);
     while (!stop && (play || Clock::now() < deadline) && !receiver) {
+        watchdog.tick();
         NDIlib_find_wait_for_sources(finder, 250);
         uint32_t count = 0;
         const auto* sources = NDIlib_find_get_current_sources(finder, &count);
@@ -259,6 +289,7 @@ int main(int argc, char** argv) {
     uint64_t watchdogShown=0;
     unsigned reconnectAttempts=0;
     while (!stop && (play || Clock::now() - start < std::chrono::seconds(60))) {
+        watchdog.tick();
         NDIlib_video_frame_v2_t video{};
         auto type = NDIlib_recv_capture_v3(receiver, &video, nullptr, nullptr, 100);
         if (type == NDIlib_frame_type_video) {
@@ -322,6 +353,7 @@ int main(int argc, char** argv) {
                 NDIlib_recv_connect(receiver,nullptr);
                 std::cout<<"[recv] reconnecting to source"<<std::endl;
                 while(!stop) {
+                    watchdog.tick();
                     NDIlib_find_wait_for_sources(finder,250);
                     uint32_t count=0;
                     const auto* sources=NDIlib_find_get_current_sources(finder,&count);
