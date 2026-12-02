@@ -149,7 +149,10 @@ public:
         std::unique_lock<std::mutex> lock(mutex);
         discarded.swap(pending); ready=false;
         discarded.reset();
-        cv.wait(lock,[&]{return !busy;});
+        if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return !busy;})) {
+            std::cerr<<"[watchdog] display worker stuck during reconnect"<<std::endl;
+            std::_Exit(1);
+        }
     }
     ~Playback() {
         { std::lock_guard<std::mutex> lock(mutex); done=true; }
@@ -252,11 +255,15 @@ int main(int argc, char** argv) {
     auto lastVideo=Clock::now();
     auto lastReconnect=lastVideo;
     uint64_t lastShown=0;
+    auto lastDisplay=Clock::now();
+    uint64_t watchdogShown=0;
+    unsigned reconnectAttempts=0;
     while (!stop && (play || Clock::now() - start < std::chrono::seconds(60))) {
         NDIlib_video_frame_v2_t video{};
         auto type = NDIlib_recv_capture_v3(receiver, &video, nullptr, nullptr, 100);
         if (type == NDIlib_frame_type_video) {
             lastVideo=Clock::now();
+            reconnectAttempts=0;
             if (total == 0)
                 std::cout << "Video: " << video.xres << 'x' << video.yres
                           << " rate " << video.frame_rate_N << '/' << video.frame_rate_D
@@ -297,8 +304,20 @@ int main(int argc, char** argv) {
             if (error) break;
         }
         if(play && playback->failed) { error=true; break; }
+        if(play) {
+            auto shown=playback->shown.load();
+            if(shown!=watchdogShown) { watchdogShown=shown; lastDisplay=Clock::now(); }
+            if(Clock::now()-lastVideo<std::chrono::seconds(2) && Clock::now()-lastDisplay>std::chrono::seconds(5)) {
+                std::cerr<<"[watchdog] receiving video but HDMI output stalled"<<std::endl;
+                std::_Exit(1);
+            }
+        }
         if(play && (type==NDIlib_frame_type_error || Clock::now()-lastVideo>std::chrono::seconds(5))) {
             if(Clock::now()-lastReconnect>=std::chrono::seconds(5)) {
+                if(++reconnectAttempts>=3) {
+                    std::cerr<<"[watchdog] repeated reconnect failure; restarting decoder"<<std::endl;
+                    std::_Exit(1);
+                }
                 playback->clear();
                 NDIlib_recv_connect(receiver,nullptr);
                 std::cout<<"[recv] reconnecting to source"<<std::endl;
@@ -314,7 +333,7 @@ int main(int argc, char** argv) {
                     }
                     if(found) break;
                 }
-                lastReconnect=lastVideo=Clock::now();
+                lastReconnect=lastVideo=lastDisplay=Clock::now();
             }
         } else if(type==NDIlib_frame_type_error) { error=true; break; }
         auto now = Clock::now();
