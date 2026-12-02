@@ -39,6 +39,26 @@ def ctl(*args,check=True):
     return subprocess.run(["systemctl",*args],check=check,timeout=20,capture_output=True,text=True)
 def active():
     return ctl("is-active","--quiet",SERVICE,check=False).returncode==0
+def live_status():
+    props=ctl("show",SERVICE,"-p","MainPID","-p","ActiveState","-p","NRestarts").stdout
+    values=dict(line.split("=",1) for line in props.splitlines() if "=" in line)
+    result={"service":values.get("ActiveState","unknown"),"restarts":values.get("NRestarts","0"),"metrics":{}}
+    try:
+        pid=int(values.get("MainPID","0"))
+        if pid>0:
+            logs=subprocess.run(["journalctl","-u",SERVICE,"_PID="+str(pid),"-b","-n","80","-o","json","--no-pager"],capture_output=True,text=True,timeout=4,check=True)
+            for line in reversed(logs.stdout.splitlines()):
+                entry=json.loads(line)
+                msg=entry.get("MESSAGE","")
+                if isinstance(msg,str) and msg.startswith("fps="):
+                    age=time.time()-int(entry["__REALTIME_TIMESTAMP"])/1e6
+                    if 0<=age<=4:
+                        result["metrics"]={k:v for k,v in (part.split("=",1) for part in msg.split() if "=" in part)}
+                    break
+        result["temperature"]=round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text())/1000,1)
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        pass
+    return result
 def install_unit():
     if not UNIT.exists() or UNIT.read_text()!=UNIT_TEXT:
         tmp=UNIT.with_suffix(".tmp")
@@ -151,6 +171,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         if not self.authorized(): return
+        if self.path=="/status":
+            try: self.reply(200,json.dumps(live_status()),"application/json")
+            except (OSError,subprocess.SubprocessError): self.reply(503,"{}","application/json")
+            return
         if self.path=="/sources":
             try:
                 result=subprocess.run(["/usr/local/bin/pindi","--list"],capture_output=True,text=True,timeout=8,check=True)
@@ -168,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
             status="Aktiv" if active() else "Gestoppt"
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
