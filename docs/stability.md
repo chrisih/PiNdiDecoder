@@ -17,3 +17,5 @@ Phases 2–6 remain open: frame watchdog/reconnect, dashboard, persistent rollba
 
 ## 2026-12-01 — update lifecycle
 ARM64 build 47 and Player service tests 4 passed for 03ed66bf. Removed legacy resume marker handling: restarting the web UI must not restart or re-enable playback. New CI pending. Remaining: transactional service state restoration, version-matched service/launcher updates, installer failure handling and hardware validation. No deployment.
+
+2026-12-02: Both CI workflows passed at e716fef9. Commit e987f313 preserves enablement when stopping playback for updates and attempts to restore prior active/enabled state after failed selection changes or update rollback. New CI pending. Remaining: package-wide update transaction including unit and launcher, robust recovery if systemctl itself fails, and targeted failure-path tests. No deployment or hardware validation.
