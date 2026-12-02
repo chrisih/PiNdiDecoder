@@ -85,13 +85,19 @@ def update_player():
             raise ValueError("Checksum mismatch")
         (d/"archive").write_bytes(archive)
         with tarfile.open(d/"archive","r:gz") as tar:
-            member=next(m for m in tar.getmembers() if m.name in ("./pindi","pindi") and m.isfile())
-            if member.size>32*1024*1024: raise ValueError("Binary too large")
-            binary=tar.extractfile(member).read()
-            member=next(m for m in tar.getmembers() if m.name in ("./webui.py","webui.py") and m.isfile())
-            if member.size>1024*1024: raise ValueError("Web UI too large")
-            ui_data=tar.extractfile(member).read()
+            def read_member(name, limit):
+                matches=[m for m in tar.getmembers() if m.name in (name, "./"+name)]
+                if len(matches)!=1 or not matches[0].isfile() or matches[0].size>limit:
+                    raise ValueError("Invalid bundle member: "+name)
+                return tar.extractfile(matches[0]).read()
+            binary=read_member("pindi",32*1024*1024)
+            ui_data=read_member("webui.py",1024*1024)
+            launcher_data=read_member("systemd/player-launch.py",1024*1024)
+            unit_data=read_member("systemd/pindi-player.service",64*1024)
             compile(ui_data,str(ui),"exec")
+            compile(launcher_data,"player-launch.py","exec")
+            if b"[Service]" not in unit_data or b"ExecStart=" not in unit_data:
+                raise ValueError("Invalid player service unit")
         if binary[:6]!=bytes([127,69,76,70,2,1]) or binary[18:20]!=bytes([183,0]):
             raise ValueError("Not an ARM64 ELF binary")
         candidate=d/"pindi"
@@ -102,21 +108,38 @@ def update_player():
         ui_candidate=d/"webui"
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
-        shutil.copy2(ui,d/"ui-backup")
+        launcher=Path("/usr/local/lib/pindi/player-launch.py")
+        unit=Path("/etc/systemd/system/pindi-player.service")
+        components=[(target,binary,0o755),(ui,ui_data,0o755),
+                    (launcher,launcher_data,0o644),(unit,unit_data,0o644)]
+        backups=[(path,path.read_bytes(),path.stat().st_mode & 0o777)
+                 for path,_,_ in components]
+        def replace_file(path,data,mode):
+            fd,tmp=tempfile.mkstemp(dir=path.parent)
+            try:
+                with os.fdopen(fd,"wb") as out:
+                    out.write(data)
+                    os.fchmod(out.fileno(),mode)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp,path)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
         running, enabled = player_running(), player_enabled()
-        shutil.copy2(target,d/"backup")
         service("stop")
         try:
-            os.replace(candidate,target)
-            os.replace(ui_candidate,ui)
+            for path,data,mode in components:
+                replace_file(path,data,mode)
+            subprocess.run(["systemctl","daemon-reload"],check=True,timeout=20)
             if running:
                 service("start")
                 time.sleep(2)
                 if not player_running(): raise ValueError("New player exited")
         except Exception:
             service("stop")
-            os.replace(d/"backup",target)
-            os.replace(d/"ui-backup",ui)
+            for path,data,mode in backups:
+                replace_file(path,data,mode)
+            subprocess.run(["systemctl","daemon-reload"],check=True,timeout=20)
             restore_player_state(running, enabled)
             raise
         (ROOT/"installed-sha256").write_text(checksum)
