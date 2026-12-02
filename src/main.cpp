@@ -123,7 +123,7 @@ class Playback {
     bool ready=false, done=false, busy=false;
 public:
     std::atomic<uint64_t> shown{0}, replaced{0};
-    std::atomic<bool> failed{false};
+    std::atomic<bool> failed{false}, hdmiWaiting{false};
 private:
     std::thread worker;
 public:
@@ -131,6 +131,8 @@ public:
         try {
             std::unique_ptr<Display> display;
             int w=0,h=0;
+            auto retry=Clock::time_point::min();
+            auto probe=Clock::now();
             while(true) {
                 LatestFrame frame;
                 {
@@ -140,6 +142,17 @@ public:
                     frame.swap(pending); ready=false; busy=true;
                 }
                 auto& v=frame.video;
+                try {
+                if(display && Clock::now()>=probe) {
+                    probe=Clock::now()+std::chrono::seconds(1);
+                    if(!display->connected()) throw std::runtime_error("HDMI disconnected");
+                }
+                if(!display && Clock::now()<retry) {
+                    frame.reset();
+                    {std::lock_guard<std::mutex> lock(mutex);busy=false;}
+                    cv.notify_all();
+                    continue;
+                }
                 if(!display || w!=v.xres || h!=v.yres) {
                     display.reset(); w=v.xres; h=v.yres;
                     display=std::make_unique<Display>(w,h);
@@ -147,6 +160,14 @@ public:
                 display->show(v.p_data,v.line_stride_in_bytes,w,h);
                 frame.reset();
                 ++shown;
+                hdmiWaiting=false;
+                } catch(const std::exception& e) {
+                    hdmiWaiting=true;
+                    std::cerr<<"[hdmi] "<<e.what()<<"; retry in 2 seconds"<<std::endl;
+                    display.reset();
+                    retry=Clock::now()+std::chrono::seconds(2);
+                    frame.reset();
+                }
                 { std::lock_guard<std::mutex> lock(mutex); busy=false; }
                 cv.notify_all();
             }
@@ -338,6 +359,7 @@ int main(int argc, char** argv) {
         if(play) {
             auto shown=playback->shown.load();
             if(shown!=watchdogShown) { watchdogShown=shown; lastDisplay=Clock::now(); }
+            if(playback->hdmiWaiting) lastDisplay=Clock::now();
             if(Clock::now()-lastVideo<std::chrono::seconds(2) && Clock::now()-lastDisplay>std::chrono::seconds(5)) {
                 std::cerr<<"[watchdog] receiving video but HDMI output stalled"<<std::endl;
                 std::_Exit(1);
@@ -380,7 +402,8 @@ int main(int argc, char** argv) {
             if(play) {
                 auto shown=playback->shown.load();
                 std::cout<<" display_fps="<<(shown-lastShown)/elapsed
-                         <<" latest_replaced="<<playback->replaced.load();
+                         <<" latest_replaced="<<playback->replaced.load()
+                         <<" hdmi_waiting="<<playback->hdmiWaiting.load();
                 lastShown=shown;
             }
             if(diagnostics) {
