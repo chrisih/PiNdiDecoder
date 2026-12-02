@@ -118,6 +118,13 @@ public:
     ~Display(){cleanup();}
     Display(const Display&)=delete;
     Display& operator=(const Display&)=delete;
+    bool connected() const {
+        auto* c=drmModeGetConnector(fd,connector);
+        if(!c) return false;
+        bool ok=c->connection==DRM_MODE_CONNECTED && c->count_modes>0;
+        drmModeFreeConnector(c);
+        return ok;
+    }
     void show(const uint8_t* data,int stride,uint32_t w,uint32_t h){
         require(data && w==width && h==height && stride>=int(w*2),"Video format/size changed or invalid stride");
         auto& b=buffers[next];
