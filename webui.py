@@ -15,28 +15,49 @@ if not TOKEN.exists():
     TOKEN.chmod(0o600)
 token=TOKEN.read_text().strip()
 lock=threading.RLock()
-player=None
 state={"source":"","profile":"performance"}
 profiles={"performance":["--performance"],"quality":["--hwdec","--play"],"software":["--play"]}
+def service(*args):
+    return subprocess.run(["systemctl", *args, "pindi-player.service"], check=True, timeout=20)
+
+def player_running():
+    return subprocess.run(["systemctl", "is-active", "--quiet", "pindi-player.service"], timeout=5).returncode == 0
+
+def player_enabled():
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", "pindi-player.service"], timeout=5).returncode == 0
+
+def restore_player_state(running, enabled):
+    service("enable" if enabled else "disable")
+    service("start" if running else "stop")
+
 def stop_player():
-    global player
-    if player and player.poll() is None:
-        player.terminate()
-        try: player.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            player.kill()
-            player.wait()
-    player=None
+    service("disable", "--now")
+
 def start_player(source,profile):
-    global player,state
-    stop_player()
-    env=os.environ.copy()
-    env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"
-    player=subprocess.Popen(["/usr/local/bin/pindi",*profiles[profile],source],env=env)
-    state={"source":source,"profile":profile}
+    global state
+    if not source or len(source)>512 or "\x00" in source or profile not in profiles:
+        raise ValueError("Invalid selection")
+    previous=state.copy()
+    running, enabled = player_running(), player_enabled()
+    selection=ROOT/"selection.json"
+    old=selection.read_bytes() if selection.exists() else None
     tmp=ROOT/"selection.tmp"
-    tmp.write_text(json.dumps(state))
-    tmp.replace(ROOT/"selection.json")
+    tmp.write_text(json.dumps({"source":source,"profile":profile}))
+    tmp.replace(selection)
+    try:
+        service("restart")
+        service("enable")
+    except (OSError,subprocess.SubprocessError):
+        if old is None:
+            selection.unlink(missing_ok=True)
+        else:
+            tmp.write_bytes(old)
+            tmp.replace(selection)
+        state=previous
+        service("stop")
+        restore_player_state(running, enabled)
+        raise
+    state={"source":source,"profile":profile}
 def player_version(path="/usr/local/bin/pindi"):
     try:
         result=subprocess.run([str(path),"--version"],capture_output=True,text=True,timeout=3,check=True)
@@ -64,13 +85,19 @@ def update_player():
             raise ValueError("Checksum mismatch")
         (d/"archive").write_bytes(archive)
         with tarfile.open(d/"archive","r:gz") as tar:
-            member=next(m for m in tar.getmembers() if m.name in ("./pindi","pindi") and m.isfile())
-            if member.size>32*1024*1024: raise ValueError("Binary too large")
-            binary=tar.extractfile(member).read()
-            member=next(m for m in tar.getmembers() if m.name in ("./webui.py","webui.py") and m.isfile())
-            if member.size>1024*1024: raise ValueError("Web UI too large")
-            ui_data=tar.extractfile(member).read()
+            def read_member(name, limit):
+                matches=[m for m in tar.getmembers() if m.name in (name, "./"+name)]
+                if len(matches)!=1 or not matches[0].isfile() or matches[0].size>limit:
+                    raise ValueError("Invalid bundle member: "+name)
+                return tar.extractfile(matches[0]).read()
+            binary=read_member("pindi",32*1024*1024)
+            ui_data=read_member("webui.py",1024*1024)
+            launcher_data=read_member("systemd/player-launch.py",1024*1024)
+            unit_data=read_member("systemd/pindi-player.service",64*1024)
             compile(ui_data,str(ui),"exec")
+            compile(launcher_data,"player-launch.py","exec")
+            if b"[Service]" not in unit_data or b"ExecStart=" not in unit_data:
+                raise ValueError("Invalid player service unit")
         if binary[:6]!=bytes([127,69,76,70,2,1]) or binary[18:20]!=bytes([183,0]):
             raise ValueError("Not an ARM64 ELF binary")
         candidate=d/"pindi"
@@ -81,22 +108,54 @@ def update_player():
         ui_candidate=d/"webui"
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
-        shutil.copy2(ui,d/"ui-backup")
-        running=player is not None and player.poll() is None
-        shutil.copy2(target,d/"backup")
-        stop_player()
+        launcher=Path("/usr/local/lib/pindi/player-launch.py")
+        unit=Path("/etc/systemd/system/pindi-player.service")
+        components=[(target,binary,0o755),(ui,ui_data,0o755),
+                    (launcher,launcher_data,0o644),(unit,unit_data,0o644)]
+        backups=[(path,path.read_bytes(),path.stat().st_mode & 0o777)
+                 for path,_,_ in components]
+        def replace_file(path,data,mode):
+            fd,tmp=tempfile.mkstemp(dir=path.parent)
+            try:
+                with os.fdopen(fd,"wb") as out:
+                    out.write(data)
+                    os.fchmod(out.fileno(),mode)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp,path)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
+        running, enabled = player_running(), player_enabled()
+        service("stop")
         try:
-            os.replace(candidate,target)
-            os.replace(ui_candidate,ui)
+            for path,data,mode in components:
+                replace_file(path,data,mode)
+            subprocess.run(["systemctl","daemon-reload"],check=True,timeout=20)
             if running:
-                start_player(state["source"],state["profile"])
+                service("start")
                 time.sleep(2)
-                if player.poll() is not None: raise ValueError("New player exited")
-        except Exception:
-            stop_player()
-            os.replace(d/"backup",target)
-            os.replace(d/"ui-backup",ui)
-            if running: start_player(state["source"],state["profile"])
+                if not player_running(): raise ValueError("New player exited")
+        except Exception as update_error:
+            recovery_errors=[]
+            def recover(action, *args, **kwargs):
+                try:
+                    action(*args, **kwargs)
+                except Exception as exc:
+                    recovery_errors.append(str(exc))
+            # A failed stop must not prevent restoring the on-disk bundle.
+            recover(service,"stop")
+            for path,data,mode in backups:
+                recover(replace_file,path,data,mode)
+            recover(subprocess.run,["systemctl","daemon-reload"],check=True,timeout=20)
+            recover(service,"enable" if enabled else "disable")
+            # Restart rather than start: a failed stop may have left the
+            # candidate process alive. Do not start a partially restored bundle.
+            if not recovery_errors:
+                recover(service,"restart" if running else "stop")
+            elif running:
+                recover(service,"stop")
+            if recovery_errors:
+                raise RuntimeError("Update failed; rollback incomplete: "+"; ".join(recovery_errors)) from update_error
             raise
         (ROOT/"installed-sha256").write_text(checksum)
         return player_version(target), running
@@ -134,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
-            status="Aktiv" if player and player.poll() is None else "Gestoppt"
+            status="Aktiv" if player_running() else "Gestoppt"
             version=html.escape(player_version())
         self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
@@ -169,8 +228,6 @@ class Handler(BaseHTTPRequestHandler):
                     before=player_version()
                     after,running=update_player()
                     message="Update installiert" if before!=after else "Version unverändert (erneut installiert)"
-                    if running:
-                        (ROOT/"resume-after-update").write_text("1")
                     self.reply(200,html.escape(message+": "+before+" → "+after)+'<p>Webinterface startet neu. <a href="/">Neu laden</a></p>')
                     self.wfile.flush()
                     subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
@@ -196,12 +253,10 @@ def shutdown(signum,frame):
 signal.signal(signal.SIGTERM,shutdown)
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
 try:
-    resume=ROOT/"resume-after-update"
-    if resume.exists():
-        resume.unlink()
-        if state["source"]: start_player(state["source"],state["profile"])
+    # systemd owns playback; restarting the web UI must not restart it.
+    (ROOT/"resume-after-update").unlink(missing_ok=True)
     server.serve_forever()
 except KeyboardInterrupt: pass
 finally:
     server.server_close()
-    with lock: stop_player()
+

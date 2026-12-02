@@ -38,6 +38,10 @@ fi
 mkdir "$tmp/player"
 tar -xzf "$artifact" -C "$tmp/player"
 test -f "$tmp/player/pindi"
+# Require a matched service bundle before touching installed components.
+for file in webui.py systemd/player-launch.py systemd/pindi-player.service; do
+  test -f "$tmp/player/$file" || { echo "Artifact lacks $file; use a complete service-enabled build."; exit 1; }
+done
 # Reuse an already installed NDI v6 runtime on updates.
 if ! ldconfig -p | grep 'libndi.so.6 ' >/dev/null; then
   cd "$tmp"
@@ -54,6 +58,12 @@ else
   echo "Existing NDI v6 runtime found; skipping SDK installation."
 fi
 sudo systemctl enable --now avahi-daemon
+web_active=0
+player_active=0
+if sudo systemctl is-active --quiet pindi-webui; then web_active=1; fi
+if sudo systemctl is-active --quiet pindi-player; then player_active=1; fi
+if ((web_active)); then sudo systemctl stop pindi-webui; fi
+if ((player_active)); then sudo systemctl stop pindi-player; fi
 sudo install -m755 "$tmp/player/pindi" /usr/local/bin/pindi
 deps=$(ldd /usr/local/bin/pindi)
 echo "$deps"
@@ -68,8 +78,10 @@ if ((wired)); then
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
 # Install web controller as an optional manually started service.
-curl -fL --retry 3 https://raw.githubusercontent.com/chrisih/PiNdiDecoder/main/webui.py -o "$tmp/webui.py"
-sudo install -m755 "$tmp/webui.py" /usr/local/bin/pindi-webui
+sudo install -d -m755 /usr/local/lib/pindi
+sudo install -m644 "$tmp/player/systemd/player-launch.py" /usr/local/lib/pindi/player-launch.py
+sudo install -m644 "$tmp/player/systemd/pindi-player.service" /etc/systemd/system/pindi-player.service
+sudo install -m755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui
 sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
 [Unit]
 Description=PiNdiDecoder Web UI
@@ -84,9 +96,9 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 UNIT
 sudo systemctl daemon-reload
-if sudo systemctl is-active --quiet pindi-webui; then
-  sudo systemctl restart pindi-webui
-fi
+if ((player_active)); then sudo systemctl start pindi-player; fi
+if ((web_active)); then sudo systemctl start pindi-webui; fi
+# Legacy selections are not automatically started: explicit Start enables autostart.
 echo "Web UI: sudo systemctl start pindi-webui"
 echo "Password: sudo cat /var/lib/pindi/web-token"
 echo "Installed. Run: pindi --list"

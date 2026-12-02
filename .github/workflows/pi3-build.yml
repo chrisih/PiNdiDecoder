@@ -60,6 +60,7 @@ jobs:
             readelf -h dist/pindi | grep AArch64
             readelf -d dist/pindi
             cp README.md webui.py dist/
+            cp -r systemd dist/
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4
