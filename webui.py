@@ -18,25 +18,56 @@ lock=threading.RLock()
 player=None
 state={"source":"","profile":"performance"}
 profiles={"performance":["--performance"],"quality":["--hwdec","--play"],"software":["--play"]}
+SERVICE="pindi-player.service"
+UNIT=Path("/etc/systemd/system")/SERVICE
+UNIT_TEXT="""[Unit]
+Description=PiNdiDecoder HDMI player
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui --player-service
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
+"""
+def ctl(*args,check=True):
+    return subprocess.run(["systemctl",*args],check=check,timeout=20,capture_output=True,text=True)
+def active():
+    return ctl("is-active","--quiet",SERVICE,check=False).returncode==0
+def install_unit():
+    if not UNIT.exists() or UNIT.read_text()!=UNIT_TEXT:
+        tmp=UNIT.with_suffix(".tmp")
+        tmp.write_text(UNIT_TEXT)
+        tmp.chmod(0o644)
+        tmp.replace(UNIT)
+        ctl("daemon-reload")
 def stop_player():
-    global player
-    if player and player.poll() is None:
-        player.terminate()
-        try: player.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            player.kill()
-            player.wait()
-    player=None
+    ctl("stop",SERVICE)
 def start_player(source,profile):
-    global player,state
-    stop_player()
-    env=os.environ.copy()
-    env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"
-    player=subprocess.Popen(["/usr/local/bin/pindi",*profiles[profile],source],env=env)
+    global state
+    if not source or profile not in profiles: raise ValueError("Invalid selection")
     state={"source":source,"profile":profile}
     tmp=ROOT/"selection.tmp"
     tmp.write_text(json.dumps(state))
     tmp.replace(ROOT/"selection.json")
+    ctl("restart",SERVICE)
+def service_main():
+    saved=json.loads((ROOT/"selection.json").read_text())
+    source=saved["source"]
+    profile=saved["profile"]
+    if not isinstance(source,str) or not source or profile not in profiles:
+        raise ValueError("Invalid selection")
+    env=os.environ.copy()
+    env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"
+    os.execve("/usr/local/bin/pindi",["/usr/local/bin/pindi","--diag",*profiles[profile],source],env)
+import sys
+if sys.argv[1:]==["--player-service"]:
+    service_main()
 def player_version(path="/usr/local/bin/pindi"):
     try:
         result=subprocess.run([str(path),"--version"],capture_output=True,text=True,timeout=3,check=True)
@@ -82,7 +113,7 @@ def update_player():
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
         shutil.copy2(ui,d/"ui-backup")
-        running=player is not None and player.poll() is None
+        running=active()
         shutil.copy2(target,d/"backup")
         stop_player()
         try:
@@ -91,7 +122,7 @@ def update_player():
             if running:
                 start_player(state["source"],state["profile"])
                 time.sleep(2)
-                if player.poll() is not None: raise ValueError("New player exited")
+                if not active(): raise ValueError("New player exited")
         except Exception:
             stop_player()
             os.replace(d/"backup",target)
@@ -134,9 +165,10 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
-            status="Aktiv" if player and player.poll() is None else "Gestoppt"
+            status="Aktiv" if active() else "Gestoppt"
+            autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
@@ -164,13 +196,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200,'Passwort geändert. Bitte mit dem neuen Passwort anmelden. <a href="/">Zurück zur Anmeldung</a>'); return
             action=form.get("action",[""])[0]
             with lock:
-                if action=="stop": stop_player()
+                if action=="stop":
+                    ctl("disable",SERVICE)
+                    stop_player()
                 elif action=="update":
                     before=player_version()
                     after,running=update_player()
                     message="Update installiert" if before!=after else "Version unverändert (erneut installiert)"
-                    if running:
-                        (ROOT/"resume-after-update").write_text("1")
                     self.reply(200,html.escape(message+": "+before+" → "+after)+'<p>Webinterface startet neu. <a href="/">Neu laden</a></p>')
                     self.wfile.flush()
                     subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
@@ -180,6 +212,7 @@ class Handler(BaseHTTPRequestHandler):
                     profile=form["profile"][0]
                     if not source or len(source)>512 or profile not in profiles: raise ValueError()
                     start_player(source,profile)
+                    ctl("enable" if form.get("autostart")==["1"] else "disable",SERVICE)
                 else: raise ValueError()
         except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError,SyntaxError) as e:
             self.reply(400,html.escape("Fehler: "+str(e))+' <a href="/">Zurück</a>'); return
@@ -194,6 +227,7 @@ except (OSError,ValueError): pass
 def shutdown(signum,frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM,shutdown)
+install_unit()
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
 try:
     resume=ROOT/"resume-after-update"
@@ -204,4 +238,4 @@ try:
 except KeyboardInterrupt: pass
 finally:
     server.server_close()
-    with lock: stop_player()
+
