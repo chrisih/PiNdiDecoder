@@ -23,6 +23,13 @@ def service(*args):
 def player_running():
     return subprocess.run(["systemctl", "is-active", "--quiet", "pindi-player.service"], timeout=5).returncode == 0
 
+def player_enabled():
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", "pindi-player.service"], timeout=5).returncode == 0
+
+def restore_player_state(running, enabled):
+    service("enable" if enabled else "disable")
+    service("start" if running else "stop")
+
 def stop_player():
     service("disable", "--now")
 
@@ -31,6 +38,7 @@ def start_player(source,profile):
     if not source or len(source)>512 or "\x00" in source or profile not in profiles:
         raise ValueError("Invalid selection")
     previous=state.copy()
+    running, enabled = player_running(), player_enabled()
     selection=ROOT/"selection.json"
     old=selection.read_bytes() if selection.exists() else None
     tmp=ROOT/"selection.tmp"
@@ -46,6 +54,8 @@ def start_player(source,profile):
             tmp.write_bytes(old)
             tmp.replace(selection)
         state=previous
+        service("stop")
+        restore_player_state(running, enabled)
         raise
     state={"source":source,"profile":profile}
 def player_version(path="/usr/local/bin/pindi"):
@@ -93,21 +103,21 @@ def update_player():
         ui_candidate.write_bytes(ui_data)
         ui_candidate.chmod(0o755)
         shutil.copy2(ui,d/"ui-backup")
-        running=player_running()
+        running, enabled = player_running(), player_enabled()
         shutil.copy2(target,d/"backup")
-        stop_player()
+        service("stop")
         try:
             os.replace(candidate,target)
             os.replace(ui_candidate,ui)
             if running:
-                start_player(state["source"],state["profile"])
+                service("start")
                 time.sleep(2)
                 if not player_running(): raise ValueError("New player exited")
         except Exception:
-            stop_player()
+            service("stop")
             os.replace(d/"backup",target)
             os.replace(d/"ui-backup",ui)
-            if running: start_player(state["source"],state["profile"])
+            restore_player_state(running, enabled)
             raise
         (ROOT/"installed-sha256").write_text(checksum)
         return player_version(target), running
