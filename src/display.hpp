@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <cstring>
+#include <cstdlib>
 #include <cerrno>
 #include <arm_neon.h>
 #include <stdexcept>
@@ -26,6 +27,10 @@ class Display {
     uint32_t pixelFormat=DRM_FORMAT_UYVY;
     uint32_t width=0,height=0;
     bool modeset=false;
+    const bool cachedConnectorStatus = [] {
+        const char* value = std::getenv("PINDI_CACHED_HDMI_STATUS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
     static void require(bool ok,const char* msg) { if(!ok) throw std::runtime_error(msg); }
     void allocate(Buffer& b,uint32_t w,uint32_t h,uint32_t format,uint32_t bpp) {
         drm_mode_create_dumb c{}; c.width=w;c.height=format==DRM_FORMAT_NV16?h*2:h;c.bpp=bpp;
@@ -119,7 +124,9 @@ public:
     Display(const Display&)=delete;
     Display& operator=(const Display&)=delete;
     bool connected() const {
-        auto* c=drmModeGetConnector(fd,connector);
+        auto* c = cachedConnectorStatus
+            ? drmModeGetConnectorCurrent(fd, connector)
+            : drmModeGetConnector(fd, connector);
         if(!c) return false;
         bool ok=c->connection==DRM_MODE_CONNECTED && c->count_modes>0;
         drmModeFreeConnector(c);
