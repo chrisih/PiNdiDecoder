@@ -111,3 +111,19 @@ Add `--check` to validate and build without installing anything. For an offline
 check provide `--artifact` and both SDKs; the Pi needs the existing runtime
 dependencies and a compiler. Advanced HX High requires a Raspberry Pi FFmpeg
 build with the NV12 output option on `h264_v4l2m2m`.
+# Quiet HDMI boot on Raspberry Pi OS
+
+The release archive includes an optional helper to hide Linux boot messages
+and the login prompt on the foreground HDMI console. It preserves serial
+console settings and the system journal. Run these commands on the Pi from
+the extracted release archive:
+
+```sh
+sudo python3 quiet-hdmi-boot.py enable
+sudo reboot
+```
+
+Use SSH or switch to another virtual console for maintenance. This setting
+does not control Raspberry Pi firmware output or install a boot animation.
+To restore the saved boot settings, run
+`sudo python3 quiet-hdmi-boot.py disable` and reboot.
