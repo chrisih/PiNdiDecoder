@@ -5,63 +5,172 @@ wired=0
 ram_logs=0
 hw_watchdog=0
 artifact=""
+standard_sdk=""
+advanced_sdk=""
+check=0
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+usage() {
+  echo "Usage: bash install.sh [--standard-sdk ARCHIVE_OR_DIR] [--advanced-sdk ARCHIVE_OR_DIR]"
+  echo "                       [--artifact FILE] [--check] [--wired-only] [--ram-logs] [--hardware-watchdog]"
+}
 while (($#)); do
   case "$1" in
     --ram-logs) ram_logs=1; shift ;;
     --hardware-watchdog) hw_watchdog=1; shift ;;
     --wired-only) wired=1; shift ;;
-    --artifact) artifact="$(realpath "$2")"; shift 2 ;;
-    *) echo "Usage: bash install.sh [--wired-only] [--ram-logs] [--hardware-watchdog] [--artifact FILE]"; exit 2 ;;
+    --artifact|--standard-sdk|--advanced-sdk)
+      (($# >= 2)) || { usage; exit 2; }
+      path=$(realpath -e -- "$2")
+      case "$1" in
+        --artifact) artifact=$path ;;
+        --standard-sdk) standard_sdk=$path ;;
+        --advanced-sdk) advanced_sdk=$path ;;
+      esac
+      shift 2 ;;
+    --check) check=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage; exit 2 ;;
   esac
 done
 [[ $(id -u) != 0 ]] || { echo "Run as normal user (sudo is used when needed)."; exit 1; }
 [[ $(dpkg --print-architecture) == arm64 ]] || { echo "64-bit Raspberry Pi OS required"; exit 1; }
 . /etc/os-release
 [[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
-if ((wired)); then
+if ((wired && !check)); then
   ip -4 route show default | grep -q 'dev eth0' || { echo "Connect Ethernet (eth0) before disabling radios."; exit 1; }
   read -r -p "Disable Wi-Fi and Bluetooth after reboot? [y/N] " answer
   [[ $answer == y || $answer == Y ]] || exit 1
 fi
-sudo apt-get update
-sudo apt-get install -y curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 unzip gh libdrm2 python3
-if [[ ${VERSION_CODENAME:-} == trixie ]]; then
-  sudo apt-get install -y libavcodec61 libavutil59
-else
-  echo "HX requires a compatible FFmpeg 7 runtime; Bookworm default FFmpeg is older."
+if ((!check)); then
+  sudo apt-get update
+  packages=(curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 libdrm2 python3)
+  if [[ ${VERSION_CODENAME:-} == trixie ]]; then
+    packages+=(libavcodec61 libavutil59)
+    if [[ -n $advanced_sdk ]]; then packages+=(ffmpeg); fi
+  fi
+  if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils); fi
+  sudo apt-get install -y "${packages[@]}"
 fi
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+was_running=0
+cleanup() {
+  if ((was_running)); then sudo systemctl start pindi-player || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
 if [[ -z $artifact ]]; then
-  gh auth status || { echo "Run gh auth login, then retry, or use --artifact FILE."; exit 1; }
-  run=$(gh run list -R "$repo" -w pi3-build.yml -b main -s success -L 1 --json databaseId --jq '.[0].databaseId')
-  [[ $run =~ ^[0-9]+$ ]] || { echo "No successful build found"; exit 1; }
-  gh run download "$run" -R "$repo" -n pindi-pi3b-arm64-bookworm -D "$tmp"
-  artifact="$tmp/pindi-pi3b-arm64-bookworm.tar.gz"
+  release="https://github.com/$repo/releases/latest/download"
+  name=pindi-pi3b-arm64-bookworm.tar.gz
+  artifact="$tmp/$name"
+  curl -fsSL --retry 3 "$release/$name.sha256" -o "$tmp/$name.sha256"
+  curl -fsSL --retry 3 "$release/$name" -o "$artifact"
+  (cd "$tmp" && sha256sum --check "$name.sha256")
 fi
 mkdir "$tmp/player"
 tar -xzf "$artifact" -C "$tmp/player"
 test -f "$tmp/player/pindi"
-# Reuse an already installed NDI v6 runtime on updates.
-if ! ldconfig -p | grep 'libndi.so.6 ' >/dev/null; then
-  cd "$tmp"
-  curl -fL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz -o sdk.tar.gz
-  tar -xzf sdk.tar.gz
-  echo "Review and accept the NDI SDK license in the official installer."
-  bash ./Install_NDI_SDK_v6_Linux.sh
-  lib="$tmp/NDI SDK for Linux/lib/aarch64-rpi4-linux-gnueabi"
-  test -d "$lib"
-  sudo install -d /usr/local/lib
-  sudo cp -a "$lib"/libndi.so* /usr/local/lib/
-  sudo ldconfig
-else
-  echo "Existing NDI v6 runtime found; skipping SDK installation."
+test -f "$tmp/player/webui.py"
+
+unpack_sdk() {
+  local input=$1 installer=$2 output=$3 entry
+  local listing
+  mkdir "$output"
+  if [[ -d $input ]]; then
+    printf '%s\n' "$input"
+    return
+  fi
+  listing=$(tar -tzf "$input")
+  if grep -qxF "$installer" <<< "$listing"; then
+    entry=$installer
+  elif grep -qxF "./$installer" <<< "$listing"; then
+    entry=./$installer
+  else
+    echo "Expected official installer $installer in $input" >&2
+    return 1
+  fi
+  tar -xzf "$input" -C "$output" -- "$entry"
+  echo "Review and accept the NDI license in the official installer." >&2
+  (cd "$output" && bash "./$installer" >&2)
+  printf '%s\n' "$output"
+}
+
+sdk_library() {
+  local directory=$1 soname=$2 candidate
+  candidate=$(find "$directory" -type f -path "*/lib/aarch64-rpi4-linux-gnueabi/$soname.*" -print -quit)
+  [[ -n $candidate ]] || { echo "Missing ARM64 $soname in $directory" >&2; return 1; }
+  printf '%s\n' "$candidate"
+}
+
+std_lib=""
+if [[ -n $standard_sdk ]] || ! /sbin/ldconfig -p | grep 'libndi.so.6 ' >/dev/null; then
+  if [[ -z $standard_sdk ]]; then
+    standard_sdk="$tmp/standard.tar.gz"
+    curl -fsSL --retry 3 https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz -o "$standard_sdk"
+  fi
+  standard_root=$(unpack_sdk "$standard_sdk" Install_NDI_SDK_v6_Linux.sh "$tmp/standard")
+  std_lib=$(sdk_library "$standard_root" libndi.so.6)
+  mkdir "$tmp/standard-runtime"
+  install -m644 "$std_lib" "$tmp/standard-runtime/libndi.so.6"
 fi
-sudo systemctl enable --now avahi-daemon
-sudo install -m755 "$tmp/player/pindi" /usr/local/bin/pindi
-deps=$(ldd /usr/local/bin/pindi)
+
+stage=""
+if [[ -n $advanced_sdk ]]; then
+  command -v ffmpeg >/dev/null || { echo "Install Raspberry Pi FFmpeg with h264_v4l2m2m NV12 support to use Advanced HX High."; exit 1; }
+  decoder_help=$(ffmpeg -hide_banner -h decoder=h264_v4l2m2m 2>&1)
+  grep -q 'pixel_format' <<< "$decoder_help" && grep -q 'nv12' <<< "$decoder_help" || {
+    echo "Advanced HX High requires a Raspberry Pi FFmpeg decoder with NV12 output."; exit 1;
+  }
+  advanced_root=$(unpack_sdk "$advanced_sdk" Install_NDI_Advanced_SDK_v6_Linux.sh "$tmp/advanced")
+  adv_lib=$(sdk_library "$advanced_root" libndi_advanced.so.6)
+  header=$(find "$advanced_root" -type f -name Processing.NDI.Advanced.h -print -quit)
+  test -n "$header"
+  source="$tmp/player/advanced-receive.cpp"
+  if [[ ! -f $source ]]; then source="$script_dir/experiments/advanced-hx/receive.cpp"; fi
+  [[ -f $source ]] || { echo "Use a current release archive or run install.sh from the PiNdiDecoder checkout."; exit 1; }
+  stage="$tmp/advanced-runtime"
+  mkdir "$stage"
+  install -m644 "$adv_lib" "$stage/libndi_advanced.so.6"
+  g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread -isystem "$(dirname "$header")" "$source" \
+    "$stage/libndi_advanced.so.6" -Wl,-rpath,'$ORIGIN' -o "$stage/pindi-advanced-hx-receive"
+  deps=$(ldd "$stage/pindi-advanced-hx-receive")
+  grep -Fq "$stage/libndi_advanced.so.6" <<< "$deps"
+  if grep -q 'not found' <<< "$deps"; then echo "$deps"; exit 1; fi
+fi
+if [[ -n $std_lib ]]; then
+  deps=$(LD_LIBRARY_PATH="$tmp/standard-runtime" ldd "$tmp/player/pindi")
+else
+  deps=$(ldd "$tmp/player/pindi")
+fi
 echo "$deps"
 if grep -q 'not found' <<< "$deps"; then echo "Missing runtime dependencies"; exit 1; fi
+if ((check)); then
+  echo "Validation complete. The release and selected SDKs are ready to install."
+  exit 0
+fi
+install_atomic() {
+  local mode=$1 input=$2 destination=$3 swap
+  swap=$(sudo mktemp "${destination}.XXXXXX")
+  sudo install -m "$mode" "$input" "$swap"
+  sudo mv -fT -- "$swap" "$destination"
+}
+if sudo systemctl is-active --quiet pindi-player; then
+  sudo systemctl stop pindi-player
+  was_running=1
+fi
+if [[ -n $std_lib ]]; then
+  sudo install -d /usr/local/lib
+  std_name=$(basename "$std_lib")
+  install_atomic 644 "$std_lib" "/usr/local/lib/$std_name"
+  sudo ln -sfn "$std_name" /usr/local/lib/libndi.so.6
+  sudo /sbin/ldconfig
+fi
+if [[ -n $stage ]]; then
+  sudo install -d -m755 /opt/pindi-advanced
+  install_atomic 644 "$stage/libndi_advanced.so.6" /opt/pindi-advanced/libndi_advanced.so.6
+  install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
+fi
+sudo systemctl enable --now avahi-daemon
+install_atomic 755 "$tmp/player/pindi" /usr/local/bin/pindi
 if ((wired)); then
   cfg=/boot/firmware/config.txt
   test -f "$cfg"
@@ -72,8 +181,7 @@ if ((wired)); then
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
 # Install web controller as an optional manually started service.
-curl -fL --retry 3 https://raw.githubusercontent.com/chrisih/PiNdiDecoder/main/webui.py -o "$tmp/webui.py"
-sudo install -m755 "$tmp/webui.py" /usr/local/bin/pindi-webui
+install_atomic 755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui
 sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
 [Unit]
 Description=PiNdiDecoder Web UI
@@ -104,6 +212,10 @@ fi
 sudo systemctl daemon-reload
 if sudo systemctl is-active --quiet pindi-webui; then
   sudo systemctl restart pindi-webui
+fi
+if ((was_running)); then
+  sudo systemctl start pindi-player
+  was_running=0
 fi
 echo "Web UI: sudo systemctl start pindi-webui"
 echo "Password: sudo cat /var/lib/pindi/web-token"

@@ -92,3 +92,22 @@ the licensed runtime with SONAME `libndi_advanced.so.6` in
 profile. The GitHub archive contains neither file. SDK trial limits apply.
 
 NDI® is a registered trademark of Vizrt NDI AB. [NDI](https://ndi.video/)
+
+### Install both NDI runtimes
+
+Run the release's `install.sh` as a regular user on the Pi. It downloads the
+latest public binary and verifies its checksum. A local `--artifact FILE`
+can be supplied for offline use. The standard SDK is downloaded from NDI when
+needed. Use `--standard-sdk ARCHIVE_OR_DIR` to supply it locally instead.
+Supply the separately obtained Advanced SDK with `--advanced-sdk ARCHIVE_OR_DIR`.
+The installer lets you review the vendor license for each archive, builds the
+Advanced receiver locally and installs its library separately.
+
+```sh
+bash install.sh --advanced-sdk /path/to/Install_NDI_Advanced_SDK_v6_Linux.tar.gz
+```
+
+Add `--check` to validate and build without installing anything. For an offline
+check provide `--artifact` and both SDKs; the Pi needs the existing runtime
+dependencies and a compiler. Advanced HX High requires a Raspberry Pi FFmpeg
+build with the NV12 output option on `h264_v4l2m2m`.

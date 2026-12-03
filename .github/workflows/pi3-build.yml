@@ -62,7 +62,8 @@ jobs:
             readelf -d dist/pindi
             strip build/pindi-advanced-hx-render build/libpindi-advanced-hx-dmabuf.so
             python3 experiments/advanced-hx/package_ui.py build dist/webui.py
-            cp README.md dist/
+            cp README.md install.sh dist/
+            cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4
