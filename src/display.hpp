@@ -29,7 +29,8 @@ class Display {
     bool modeset=false;
     const bool cachedConnectorStatus = [] {
         const char* value = std::getenv("PINDI_CACHED_HDMI_STATUS");
-        return value && std::strcmp(value, "1") == 0;
+        // Cached status is the default; explicitly set 0 to force active probing.
+        return !value || std::strcmp(value, "0") != 0;
     }();
     static void require(bool ok,const char* msg) { if(!ok) throw std::runtime_error(msg); }
     void allocate(Buffer& b,uint32_t w,uint32_t h,uint32_t format,uint32_t bpp) {
