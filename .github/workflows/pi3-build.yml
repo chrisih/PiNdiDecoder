@@ -26,7 +26,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e GITHUB_SHA -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
-            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev pkg-config
+            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev pkg-config python3
             mkdir -p /tmp/ndi
             curl --fail --location --retry 3 "$NDI_SDK_URL" -o /tmp/ndi/sdk.tar.gz
             tar -xf /tmp/ndi/sdk.tar.gz -C /tmp/ndi
@@ -52,6 +52,7 @@ jobs:
             test -n "$lib"
             echo "Selected SDK library: $lib"
             cmake -S . -B build -DPINDI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}+${GITHUB_SHA:0:8}" -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+            cmake -S . -B build -DPINDI_BUILD_HX_OUTPUT=ON
             cmake --build build -j2
             mkdir -p dist
             install -m755 build/pindi dist/pindi
@@ -59,7 +60,9 @@ jobs:
             file dist/pindi
             readelf -h dist/pindi | grep AArch64
             readelf -d dist/pindi
-            cp README.md webui.py dist/
+            strip build/pindi-advanced-hx-render build/libpindi-advanced-hx-dmabuf.so
+            python3 experiments/advanced-hx/package_ui.py build dist/webui.py
+            cp README.md dist/
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4
@@ -88,4 +91,4 @@ jobs:
         run: |
           tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           sha256sum pindi-pi3b-arm64-bookworm.tar.gz > pindi-pi3b-arm64-bookworm.tar.gz.sha256
-          gh release create "$tag" pindi-pi3b-arm64-bookworm.tar.gz pindi-pi3b-arm64-bookworm.tar.gz.sha256 --target "$GITHUB_SHA" --title "$tag" --notes "Successful ARM64 build $GITHUB_SHA" --latest
+          gh release create "$tag" pindi-pi3b-arm64-bookworm.tar.gz pindi-pi3b-arm64-bookworm.tar.gz.sha256 --target "$GITHUB_SHA" --title "$tag" --notes "ARM64 build $GITHUB_SHA. The Quality profile supports locally provisioned NDI Advanced receivers with H.264 passthrough, NV12 DMA-BUF, and low-latency DRM presentation. The Advanced SDK and SDK-linked receiver must be provisioned locally. Standard profiles remain available." --latest

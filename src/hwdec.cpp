@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/resource.h>
 #include <climits>
+#include <initializer_list>
 
 namespace {
 struct AVCodec;

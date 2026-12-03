@@ -6,6 +6,7 @@ from urllib.parse import parse_qs
 from pathlib import Path
 import html
 import urllib.request, tempfile, hashlib, tarfile, shutil
+import base64
 
 ROOT=Path("/var/lib/pindi")
 ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -18,6 +19,10 @@ lock=threading.RLock()
 player=None
 state={"source":"","profile":"performance"}
 profiles={"performance":["--performance"],"quality":["--hwdec","--play"],"software":["--play"]}
+ADVANCED_RUNTIME=Path("/opt/pindi-advanced")
+# The release build fills these with project-owned output tools only.
+ADVANCED_RELEASE_ID=""
+ADVANCED_RELEASE_TOOLS={}
 SERVICE="pindi-player.service"
 UNIT=Path("/etc/systemd/system")/SERVICE
 UNIT_TEXT="""[Unit]
@@ -87,6 +92,24 @@ def start_player(source,profile):
     tmp.write_text(json.dumps(state))
     tmp.replace(ROOT/"selection.json")
     ctl("restart",SERVICE)
+def advanced_service():
+    if not all((ADVANCED_RUNTIME/name).is_file()
+               for name in ("pindi-advanced-hx-receive","libndi_advanced.so.6")):
+        return None
+    if not ADVANCED_RELEASE_TOOLS:
+        launcher=ADVANCED_RUNTIME/"service.py"
+        return launcher if launcher.is_file() else None
+    destination=ROOT/("advanced-tools-"+ADVANCED_RELEASE_ID)
+    if not destination.is_dir():
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            stage=Path(directory)
+            for name,data in ADVANCED_RELEASE_TOOLS.items():
+                tool=stage/name
+                tool.write_bytes(base64.b64decode(data,validate=True))
+                tool.chmod(0o700)
+            stage.rename(destination)
+    return destination/"service.py"
+
 def service_main():
     saved=json.loads((ROOT/"selection.json").read_text())
     source=saved["source"]
@@ -94,6 +117,12 @@ def service_main():
     if not isinstance(source,str) or not source or profile not in profiles:
         raise ValueError("Invalid selection")
     env=os.environ.copy()
+    if profile=="quality":
+        advanced=advanced_service()
+        if advanced:
+            python="/usr/bin/python3"
+            env["PINDI_ADVANCED_RUNTIME"]=str(ADVANCED_RUNTIME)
+            os.execve(python,[python,str(advanced),source],env)
     env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"
     os.execve("/usr/local/bin/pindi",["/usr/local/bin/pindi","--diag",*profiles[profile],source],env)
 import sys
@@ -252,11 +281,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path!="/": self.reply(404,"Not found"); return
         with lock:
             source=html.escape(state["source"],quote=True)
-            options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High (experimentell)"),("software","Software – High")])
+            options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High"),("software","Software – High")])
             status="Aktiv" if active() else "Gestoppt"
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label>NDI-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><a href="https://ndi.video/" style="color:#8abfff">NDI®</a>-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p><small>NDI® is a registered trademark of Vizrt NDI AB.</small></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
