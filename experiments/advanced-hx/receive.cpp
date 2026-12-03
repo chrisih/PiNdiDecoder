@@ -8,17 +8,22 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <vector>
+#include <utility>
 
 using Clock = std::chrono::steady_clock;
 class PacketWriter {
+    struct Packet {
+        std::unique_ptr<unsigned char[]> bytes;
+        size_t size=0;
+    };
     static constexpr size_t maxPackets=64;
     static constexpr size_t maxBytes=8*1024*1024;
     std::mutex mutex;
     std::condition_variable ready;
-    std::deque<std::vector<unsigned char>> pending;
+    std::deque<Packet> pending;
     size_t pendingBytes=0, peak=0;
     bool closed=false;
     std::atomic<bool> writeFailed{false};
@@ -29,17 +34,17 @@ class PacketWriter {
 
     void run() {
         for(;;) {
-            std::vector<unsigned char> data;
+            Packet data;
             {
                 std::unique_lock lock(mutex);
                 ready.wait(lock,[&]{return closed || !pending.empty();});
                 if(pending.empty()) break;
                 data=std::move(pending.front());
                 pending.pop_front();
-                pendingBytes-=data.size();
+                pendingBytes-=data.size;
             }
             auto start=Clock::now();
-            if(std::fwrite(data.data(),1,data.size(),stdout)!=data.size()) {
+            if(std::fwrite(data.bytes.get(),1,data.size,stdout)!=data.size) {
                 writeFailed=true;
                 return;
             }
@@ -64,9 +69,11 @@ public:
         {
             std::lock_guard lock(mutex);
             if(failed() || pending.size()>=maxPackets || total>maxBytes-pendingBytes) return false;
-            auto& data=pending.emplace_back(total);
-            if(extraSize) std::memcpy(data.data(),extra,extraSize);
-            std::memcpy(data.data()+extraSize,payload,size);
+            // Both copies below initialize every byte before the writer can see it.
+            Packet data{std::unique_ptr<unsigned char[]>(new unsigned char[total]),total};
+            if(extraSize) std::memcpy(data.bytes.get(),extra,extraSize);
+            std::memcpy(data.bytes.get()+extraSize,payload,size);
+            pending.push_back(std::move(data));
             pendingBytes+=total;
             if(pending.size()>peak) peak=pending.size();
         }

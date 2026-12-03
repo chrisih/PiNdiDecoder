@@ -11,7 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>
-#include <arm_neon.h>
+#include "uyvy_output.hpp"
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -136,24 +136,29 @@ public:
     void show(const uint8_t* data,int stride,uint32_t w,uint32_t h){
         require(data && w==width && h==height && stride>=int(w*2),"Video format/size changed or invalid stride");
         auto& b=buffers[next];
-        for(uint32_t y=0;y<h;++y){
-            auto* dst=static_cast<uint8_t*>(b.data)+y*b.pitch;
-            const auto* src=data+y*stride;
-            if(pixelFormat==DRM_FORMAT_NV16){
-                auto* uv=dst+static_cast<size_t>(b.pitch)*h;
-                uint32_t x=0;
-                for(;x+16<=w;x+=16){
-                    auto v=vld2q_u8(src+2*x);
-                    vst1q_u8(uv+x,v.val[0]);
-                    vst1q_u8(dst+x,v.val[1]);
+        auto* pixels = static_cast<uint8_t*>(b.data);
+        using uyvy_output::Packed;
+        if (pixelFormat == DRM_FORMAT_YUYV) {
+            uyvy_output::copy_packed<Packed::yuyv>(data,pixels,w,h,stride,b.pitch);
+        } else if (pixelFormat == DRM_FORMAT_YVYU) {
+            uyvy_output::copy_packed<Packed::yvyu>(data,pixels,w,h,stride,b.pitch);
+        } else if (pixelFormat == DRM_FORMAT_VYUY) {
+            uyvy_output::copy_packed<Packed::vyuy>(data,pixels,w,h,stride,b.pitch);
+        } else {
+            for(uint32_t y=0;y<h;++y){
+                auto* dst=pixels+y*b.pitch;
+                const auto* src=data+y*stride;
+                if(pixelFormat==DRM_FORMAT_NV16){
+                    auto* uv=dst+static_cast<size_t>(b.pitch)*h;
+                    uint32_t x=0;
+                    for(;x+16<=w;x+=16){
+                        auto v=vld2q_u8(src+2*x);
+                        vst1q_u8(uv+x,v.val[0]);
+                        vst1q_u8(dst+x,v.val[1]);
+                    }
+                    for(;x<w;++x){uv[x]=src[2*x];dst[x]=src[2*x+1];}
                 }
-                for(;x<w;++x){uv[x]=src[2*x];dst[x]=src[2*x+1];}
-            }
-            else if(pixelFormat==DRM_FORMAT_UYVY)std::memcpy(dst,src,w*2);
-            else for(uint32_t x=0;x<w*2;x+=4){
-                if(pixelFormat==DRM_FORMAT_YUYV){dst[x]=src[x+1];dst[x+1]=src[x];dst[x+2]=src[x+3];dst[x+3]=src[x+2];}
-                else if(pixelFormat==DRM_FORMAT_YVYU){dst[x]=src[x+1];dst[x+1]=src[x+2];dst[x+2]=src[x+3];dst[x+3]=src[x];}
-                else {dst[x]=src[x+2];dst[x+1]=src[x+1];dst[x+2]=src[x];dst[x+3]=src[x+3];}
+                else std::memcpy(dst,src,w*2);
             }
         }
         require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,0,0,w<<16,h<<16)==0,"UYVY plane update failed");
