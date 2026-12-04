@@ -213,7 +213,7 @@ extern "C" void pindi_enable_hwdec(bool hardware) {
     enabled.store(true);
     std::fprintf(stderr, "[hwdec] %s mode enabled\n",hardware?"experimental H264 lookup override":"software trace");
 }
-extern "C" __attribute__((visibility("hidden"))) Lookup pindi_hwdec_real_lookup() {
+extern "C" __attribute__((visibility("hidden"), used)) Lookup pindi_hwdec_real_lookup() {
     return realLookup();
 }
 
@@ -241,7 +241,7 @@ asm(
     ".size dlsym, .-dlsym\n"
 );
 
-extern "C" __attribute__((visibility("hidden"))) void* pindi_hwdec_lookup(void* handle, const char* name) noexcept {
+extern "C" __attribute__((visibility("hidden"), used)) void* pindi_hwdec_lookup(void* handle, const char* name) noexcept {
     auto lookup = realLookup();
     if (!lookup) return nullptr;
     auto result = lookup(handle, name);
