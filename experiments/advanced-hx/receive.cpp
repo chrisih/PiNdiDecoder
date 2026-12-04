@@ -105,6 +105,9 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
     unsigned count=0, keys=0, skipped=0, invalid=0;
     PacketWriter output;
     bool started=false;
+    const auto captureStart=Clock::now();
+    auto lastVideo=captureStart;
+    bool outageReported=false;
     int status=0;
     while(Clock::now()<deadline && !output.failed()) {
         if(service && Clock::now()>=nextStats) {
@@ -121,8 +124,21 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
         }
         NDIlib_video_frame_v2_t video{};
         auto result=NDIlib_recv_capture_v3(receiver,&video,nullptr,nullptr,100);
+        const auto now=Clock::now();
+        const auto elapsed=std::chrono::duration_cast<std::chrono::seconds>(now-captureStart).count();
+        const auto silence=std::chrono::duration_cast<std::chrono::seconds>(now-lastVideo).count();
+        if(result==NDIlib_frame_type_error || (started && silence>=5 && !outageReported)) {
+            const int connections=NDIlib_recv_get_no_connections(receiver);
+            const bool nearLimit=elapsed>=1790 && elapsed<=1830;
+            std::fprintf(stderr,"receiver_event reason=%s license_suspected=%d elapsed_s=%lld silence_s=%lld connections=%d packets=%u\n",
+                result==NDIlib_frame_type_error?"sdk_error":"video_silence",int(started && nearLimit),
+                (long long)elapsed,(long long)silence,connections,count);
+            outageReported=true;
+        }
         if(result==NDIlib_frame_type_error) { status=1; break; }
         if(result!=NDIlib_frame_type_video) continue;
+        lastVideo=now;
+        outageReported=false;
         NDIlib_compressed_packet_t packet{};
         size_t bytes=video.data_size_in_bytes>0?video.data_size_in_bytes:0;
         if(video.p_data && bytes>=sizeof(packet)) std::memcpy(&packet,video.p_data,sizeof(packet));
