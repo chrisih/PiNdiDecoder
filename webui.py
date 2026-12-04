@@ -126,7 +126,8 @@ def switch_cec_source(step):
         source=adjacent_source(sources,state["source"],step)
         if source and source!=state["source"]:
             start_player(source,state["profile"])
-            print(f"[CEC] Selected {source}",flush=True)
+            ctl("enable",SERVICE)
+            print(f"[CEC] Selected {source}; autostart enabled",flush=True)
 
 
 # Linux input_event uses native time and alignment on both 32- and 64-bit Pi OS.

@@ -97,9 +97,9 @@ service for unattended playback and ensure it can acquire the HDMI DRM device.
 
 When the TV forwards Channel Up or Channel Down over HDMI-CEC, PiNdiDecoder
 steps through the alphabetically sorted NDI sources and wraps at either end.
-It keeps the current playback profile and boot setting. Holding a key does not
-cycle repeatedly. HDMI-CEC must be enabled on the TV. Some TVs handle the
-channel keys locally, even with CEC enabled.
+A source change keeps the current playback profile and enables autostart with
+the selected source. Holding a key does not cycle repeatedly. HDMI-CEC must be
+enabled on the TV. Some TVs handle the channel keys locally, even with CEC enabled.
 
 The web service requires the Linux CEC input device and the optional
 `cec-ctl` utility (Debian package `v4l-utils`). It registers as
