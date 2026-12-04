@@ -7,7 +7,9 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <poll.h>
+#include <algorithm>
+#include <cmath>
+#include <tuple>
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>
@@ -15,6 +17,11 @@
 #include <stdexcept>
 #include <string>
 #include <iostream>
+
+class PlaneUpdateError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class Display {
     int fd=-1;
@@ -26,7 +33,20 @@ class Display {
     unsigned crtcIndex=0;
     uint32_t pixelFormat=DRM_FORMAT_UYVY;
     uint32_t width=0,height=0;
-    bool modeset=false;
+    bool modeset=false, blockingPlaneUpdate=false;
+    static double refresh(const drmModeModeInfo& m) {
+        return m.htotal && m.vtotal ? 1000.0*m.clock/m.htotal/m.vtotal : m.vrefresh;
+    }
+    static auto modeScore(const drmModeModeInfo& m,double fps) {
+        const double hz=refresh(m);
+        const bool progressive=!(m.flags&(DRM_MODE_FLAG_INTERLACE|DRM_MODE_FLAG_DBLSCAN));
+        const int size=m.hdisplay==1920 && m.vdisplay==1080 ? 0 :
+            m.hdisplay==1280 && m.vdisplay==720 ? 1 :
+            m.hdisplay<=1920 && m.vdisplay<=1080 ? 2 : 3;
+        const double multiple=std::max(1.0,std::round(hz/fps));
+        return std::make_tuple(!progressive,size,hz+0.12<fps,std::abs(hz-multiple*fps),
+                               -int(m.hdisplay)*int(m.vdisplay),-hz);
+    }
     const bool cachedConnectorStatus = [] {
         const char* value = std::getenv("PINDI_CACHED_HDMI_STATUS");
         // Cached status is the default; explicitly set 0 to force active probing.
@@ -63,7 +83,8 @@ class Display {
         close(fd);fd=-1;
     }
 public:
-    Display(uint32_t w,uint32_t h):width(w),height(h) {
+    Display(uint32_t w,uint32_t h,int rateN,int rateD):width(w),height(h) {
+        const double fps=rateN>0 && rateD>0 ? double(rateN)/rateD : 60.0;
         try {
             for(int i=0;i<8 && fd<0;++i){
                 std::string path="/dev/dri/card"+std::to_string(i);
@@ -80,7 +101,8 @@ public:
                                 if(!e)continue;
                                 for(int n=0;n<r->count_crtcs && n<32;++n)if(e->possible_crtcs&(1u<<n)){
                                     connector=c->connector_id;crtc=r->crtcs[n];mode=c->modes[0];
-                                    for(int m=0;m<c->count_modes;++m)if(c->modes[m].hdisplay==1920 && c->modes[m].vdisplay==1080 && c->modes[m].vrefresh>=50){mode=c->modes[m];break;}
+                                    for(int m=1;m<c->count_modes;++m)
+                                        if(modeScore(c->modes[m],fps)<modeScore(mode,fps)) mode=c->modes[m];
                                     break;
                                 }
                                 drmModeFreeEncoder(e);
@@ -94,6 +116,10 @@ public:
             }
             require(fd>=0,"No connected HDMI DRM card (check cable and permissions)");
             require(drmSetMaster(fd)==0,"Cannot acquire DRM master; stop desktop/compositor");
+            if(auto* version=drmGetVersion(fd)) {
+                blockingPlaneUpdate=std::string(version->name,version->name_len)=="vc4";
+                drmFreeVersion(version);
+            }
             saved=drmModeGetCrtc(fd,crtc);
             auto* r=drmModeGetResources(fd);
             require(r!=nullptr,"DRM resources unavailable");
@@ -118,7 +144,7 @@ public:
             for(auto& b:buffers)allocate(b,w,h,pixelFormat,pixelFormat==DRM_FORMAT_NV16?8:16);
             require(drmModeSetCrtc(fd,crtc,background.fb,0,0,&connector,1,&mode)==0,"HDMI modeset failed");
             modeset=true;
-            std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<mode.vrefresh<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
+            std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<refresh(mode)<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
         }catch(...){cleanup();throw;}
     }
     ~Display(){cleanup();}
@@ -133,7 +159,14 @@ public:
         drmModeFreeConnector(c);
         return ok;
     }
-    void show(const uint8_t* data,int stride,uint32_t w,uint32_t h){
+    void resize(uint32_t w,uint32_t h) {
+        if(w==width && h==height) return;
+        require(drmModeSetPlane(fd,plane,crtc,0,0,0,0,0,0,0,0,0,0)==0,"Cannot release old video buffers");
+        for(auto& buffer:buffers) release(buffer);
+        for(auto& buffer:buffers) allocate(buffer,w,h,pixelFormat,pixelFormat==DRM_FORMAT_NV16?8:16);
+        width=w;height=h;next=0;
+    }
+    void show(const uint8_t* data,int stride,uint32_t w,uint32_t h,double aspect=0){
         require(data && w==width && h==height && stride>=int(w*2),"Video format/size changed or invalid stride");
         auto& b=buffers[next];
         auto* pixels = static_cast<uint8_t*>(b.data);
@@ -161,11 +194,22 @@ public:
                 else std::memcpy(dst,src,w*2);
             }
         }
-        require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,0,0,w<<16,h<<16)==0,"UYVY plane update failed");
-        drmVBlank v{};v.request.type=static_cast<drmVBlankSeqType>(DRM_VBLANK_RELATIVE | (crtcIndex << DRM_VBLANK_HIGH_CRTC_SHIFT));v.request.sequence=1;
-        int rc;
-        do { rc=drmWaitVBlank(fd,&v); } while(rc!=0 && errno==EINTR);
-        if(rc!=0) throw std::runtime_error("Vblank wait failed on CRTC index "+std::to_string(crtcIndex)+": "+std::strerror(errno));
+        const uint32_t outputW=mode.hdisplay,outputH=mode.vdisplay;
+        if(!std::isfinite(aspect) || aspect<=0) aspect=double(w)/h;
+        uint32_t dstW=outputW,dstH=outputH;
+        if(aspect>double(outputW)/outputH) dstH=std::max(1u,uint32_t(std::lround(outputW/aspect)));
+        else dstW=std::max(1u,uint32_t(std::lround(outputH*aspect)));
+        if(drmModeSetPlane(fd,plane,crtc,b.fb,0,(outputW-dstW)/2,(outputH-dstH)/2,dstW,dstH,0,0,w<<16,h<<16)!=0)
+            throw PlaneUpdateError("YUV plane update failed");
+        // vc4 completes the blocking atomic plane commit before returning.
+        if(!blockingPlaneUpdate) {
+            drmVBlank v{};
+            v.request.type=static_cast<drmVBlankSeqType>(DRM_VBLANK_RELATIVE | (crtcIndex << DRM_VBLANK_HIGH_CRTC_SHIFT));
+            v.request.sequence=1;
+            int rc;
+            do { rc=drmWaitVBlank(fd,&v); } while(rc!=0 && errno==EINTR);
+            if(rc!=0) throw std::runtime_error("Vblank wait failed: "+std::string(std::strerror(errno)));
+        }
         next^=1;
     }
 };

@@ -8,9 +8,19 @@ find_library(NDI_LIBRARY NAMES ndi HINTS "${NDI_ROOT}/lib" "${NDI_ROOT}/lib/aarc
 if(NOT NDI_INCLUDE OR NOT NDI_LIBRARY)
   message(FATAL_ERROR "Specify NDI_INCLUDE and NDI_LIBRARY for your SDK architecture")
 endif()
-add_executable(pindi src/main.cpp src/hwdec.cpp)
-set_target_properties(pindi PROPERTIES ENABLE_EXPORTS ON)
-target_link_libraries(pindi PRIVATE ${CMAKE_DL_LIBS})
+add_executable(pindi src/main.cpp)
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <features.h>
+#if !defined(__aarch64__) || !defined(__GLIBC__)
+#error unsupported
+#endif
+int main() { return 0; }" PINDI_CAN_PRELOAD_HWDEC)
+if(PINDI_CAN_PRELOAD_HWDEC)
+  add_library(pindi-hwdec MODULE src/hwdec.cpp)
+  target_link_libraries(pindi-hwdec PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(pindi PRIVATE PINDI_HWDEC_PRELOAD)
+  target_link_libraries(pindi PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_include_directories(pindi PRIVATE "${NDI_INCLUDE}")
 target_link_libraries(pindi PRIVATE "${NDI_LIBRARY}")
 target_compile_options(pindi PRIVATE -Wall -Wextra -Wpedantic)
@@ -21,6 +31,9 @@ target_link_libraries(pindi PRIVATE PkgConfig::DRM)
 
 find_package(Threads REQUIRED)
 target_link_libraries(pindi PRIVATE Threads::Threads)
+if(TARGET pindi-hwdec)
+  target_link_libraries(pindi-hwdec PRIVATE Threads::Threads)
+endif()
 
 set(PINDI_VERSION "local" CACHE STRING "Player build version")
 target_compile_definitions(pindi PRIVATE PINDI_VERSION="${PINDI_VERSION}")

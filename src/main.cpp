@@ -98,7 +98,107 @@ struct Diagnostics {
         ready=true;
     }
 };
-void enable_hwdec(bool hardware);
+#ifdef PINDI_HWDEC_PRELOAD
+#include <dlfcn.h>
+#include <linux/videodev2.h>
+
+bool hasH264Decoder() {
+    std::error_code error;
+    std::filesystem::directory_iterator entries("/sys/class/video4linux",error),end;
+    for(;entries!=end && !error;entries.increment(error)) {
+        const auto device=std::filesystem::path("/dev")/entries->path().filename();
+        const int node=open(device.c_str(),O_RDWR|O_NONBLOCK|O_CLOEXEC);
+        if(node<0) continue;
+        v4l2_capability cap{};
+        bool found=false;
+        if(ioctl(node,VIDIOC_QUERYCAP,&cap)==0) {
+            const auto flags=cap.capabilities&V4L2_CAP_DEVICE_CAPS?cap.device_caps:cap.capabilities;
+            for(const auto type:{V4L2_BUF_TYPE_VIDEO_OUTPUT,V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE}) {
+                const auto mem2mem=type==V4L2_BUF_TYPE_VIDEO_OUTPUT?V4L2_CAP_VIDEO_M2M:V4L2_CAP_VIDEO_M2M_MPLANE;
+                if(!(flags&mem2mem)) continue;
+                v4l2_fmtdesc format{};
+                format.type=type;
+                for(;ioctl(node,VIDIOC_ENUM_FMT,&format)==0;++format.index)
+                    if(format.pixelformat==V4L2_PIX_FMT_H264) {found=true;break;}
+            }
+        }
+        close(node);
+        if(found) return true;
+    }
+    return false;
+}
+#endif
+
+void enableHwdec(bool hardware,char** argv) {
+#ifdef PINDI_HWDEC_PRELOAD
+    using Enable=void (*)(bool);
+    if(auto enable=reinterpret_cast<Enable>(dlsym(RTLD_DEFAULT,"pindi_enable_hwdec"))) {
+        unsetenv("PINDI_HWDEC_REEXEC");
+        enable(hardware);
+        return;
+    }
+    if(std::getenv("PINDI_HWDEC_REEXEC")) {
+        unsetenv("PINDI_HWDEC_REEXEC");
+        std::cerr<<"[hwdec] optional module failed to load; using SDK decoder\n";
+        return;
+    }
+    if(hardware && !hasH264Decoder()) {
+        std::cerr<<"[hwdec] no accessible V4L2 H.264 decoder; using SDK decoder\n";
+        return;
+    }
+    std::error_code error;
+    const auto executable=std::filesystem::read_symlink("/proc/self/exe",error);
+    if(error) return;
+    const char* configured=std::getenv("PINDI_HWDEC_LIBRARY");
+    const auto module=configured?std::filesystem::path(configured):executable.parent_path()/"libpindi-hwdec.so";
+    if(!module.is_absolute() || access(module.c_str(),R_OK)!=0) {
+        std::cerr<<"[hwdec] optional module unavailable; using SDK decoder\n";
+        return;
+    }
+    const char* previous=std::getenv("LD_PRELOAD");
+    std::string preload=module.string();
+    if(previous && *previous) preload+=":"+std::string(previous);
+    setenv("LD_PRELOAD",preload.c_str(),1);
+    setenv("PINDI_HWDEC_REEXEC","1",1);
+    execv(executable.c_str(),argv);
+    std::cerr<<"[hwdec] cannot start optional module: "<<std::strerror(errno)<<'\n';
+#else
+    (void)hardware;
+    (void)argv;
+    std::cerr<<"[hwdec] optional module not supported on this build; using SDK decoder\n";
+#endif
+}
+bool isBgr(const NDIlib_video_frame_v2_t& frame) {
+    return frame.FourCC==NDIlib_FourCC_video_type_BGRA || frame.FourCC==NDIlib_FourCC_video_type_BGRX;
+}
+
+bool validDisplayFrame(const NDIlib_video_frame_v2_t& frame) {
+    return (frame.FourCC==NDIlib_FourCC_video_type_UYVY || frame.FourCC==NDIlib_FourCC_video_type_UYVA || isBgr(frame)) &&
+        frame.p_data && frame.xres>0 && frame.yres>0 && frame.xres<=8192 && frame.yres<=8192 &&
+        frame.xres%2==0 && frame.line_stride_in_bytes>=frame.xres*(isBgr(frame)?4:2);
+}
+
+void convertBgr(const NDIlib_video_frame_v2_t& frame,std::vector<uint8_t>& output) {
+    const int stride=frame.xres*2;
+    output.resize(static_cast<size_t>(stride)*frame.yres);
+    const bool hd=frame.yres>=720;
+    const int rY=hd?47:66,gY=hd?157:129,bY=hd?16:25;
+    const int rU=hd?-26:-38,gU=hd?-87:-74;
+    const int gV=hd?-102:-94,bV=hd?-10:-18;
+    const auto byte=[](int value){return static_cast<uint8_t>(std::clamp(value,0,255));};
+    for(int y=0;y<frame.yres;++y) {
+        const auto* src=frame.p_data+static_cast<size_t>(y)*frame.line_stride_in_bytes;
+        auto* dst=output.data()+static_cast<size_t>(y)*stride;
+        for(int x=0;x<frame.xres;x+=2,src+=8,dst+=4) {
+            const int b=src[0]+src[4],g=src[1]+src[5],r=src[2]+src[6];
+            dst[0]=byte((128*512+rU*r+gU*g+112*b+256)/512);
+            dst[2]=byte((128*512+112*r+gV*g+bV*b+256)/512);
+            dst[1]=byte(16+(rY*src[2]+gY*src[1]+bY*src[0]+128)/256);
+            dst[3]=byte(16+(rY*src[6]+gY*src[5]+bY*src[4]+128)/256);
+        }
+    }
+}
+
 // Own SDK frames until the display worker has finished reading their pixels.
 struct LatestFrame {
     NDIlib_recv_instance_t receiver=nullptr;
@@ -130,7 +230,9 @@ public:
     Playback():worker([this]{
         try {
             std::unique_ptr<Display> display;
-            int w=0,h=0;
+            int rateN=0,rateD=0;
+            bool planeFailed=false;
+            std::vector<uint8_t> converted;
             auto retry=Clock::time_point::min();
             auto probe=Clock::now();
             while(true) {
@@ -153,14 +255,28 @@ public:
                     cv.notify_all();
                     continue;
                 }
-                if(!display || w!=v.xres || h!=v.yres) {
-                    display.reset(); w=v.xres; h=v.yres;
-                    display=std::make_unique<Display>(w,h);
+                const bool validRate=v.frame_rate_N>0 && v.frame_rate_D>0;
+                if(!display || (validRate && int64_t(rateN)*v.frame_rate_D!=int64_t(v.frame_rate_N)*rateD)) {
+                    display.reset();
+                    rateN=validRate?v.frame_rate_N:60;rateD=validRate?v.frame_rate_D:1;
+                    display=std::make_unique<Display>(v.xres,v.yres,rateN,rateD);
+                    planeFailed=false;
                 }
-                display->show(v.p_data,v.line_stride_in_bytes,w,h);
+                display->resize(v.xres,v.yres);
+                try {
+                    const bool rgb=isBgr(v);
+                    if(rgb) convertBgr(v,converted);
+                    display->show(rgb?converted.data():v.p_data,rgb?v.xres*2:v.line_stride_in_bytes,
+                                  v.xres,v.yres,v.picture_aspect_ratio);
+                    ++shown;
+                    planeFailed=false;
+                    hdmiWaiting=false;
+                } catch(const PlaneUpdateError&) {
+                    if(planeFailed) throw;
+                    planeFailed=true;
+                    std::cerr<<"[hdmi] plane update failed; retrying on the next frame\n";
+                }
                 frame.reset();
-                ++shown;
-                hdmiWaiting=false;
                 } catch(const std::exception& e) {
                     hdmiWaiting=true;
                     std::cerr<<"[hdmi] "<<e.what()<<"; retry in 2 seconds"<<std::endl;
@@ -178,10 +294,6 @@ public:
         }
     }) {}
     void submit(NDIlib_recv_instance_t receiver, NDIlib_video_frame_v2_t& v) {
-        if(v.FourCC!=NDIlib_FourCC_video_type_UYVY || !v.p_data ||
-           v.xres<=0 || v.yres<=0 || v.xres>8192 || v.yres>8192 ||
-           v.xres%2 || v.line_stride_in_bytes<v.xres*2)
-            throw std::runtime_error("Invalid UYVY frame");
         LatestFrame discarded;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -216,6 +328,12 @@ int main(int argc, char** argv) {
         std::cout << PINDI_VERSION << '\n';
         return 0;
     }
+    const int option=argc>1 && std::strcmp(argv[1],"--diag")==0 ? 2 : 1;
+    if(argc>option) {
+        const std::string mode(argv[option]);
+        if(mode=="--hwdec" || mode=="--performance" || mode=="--swtrace")
+            enableHwdec(mode!="--swtrace",argv);
+    }
     bool diagnostics=false;
     if (argc>1 && std::string(argv[1])=="--diag") {
         diagnostics=true;
@@ -223,12 +341,10 @@ int main(int argc, char** argv) {
         --argc;
     }
     if(argc>1 && std::string(argv[1])=="--performance") {
-        enable_hwdec(true);
         setenv("PINDI_BANDWIDTH","low",1);
         argv[1]=const_cast<char*>("--play");
     }
     if (argc > 1 && (std::string(argv[1]) == "--hwdec" || std::string(argv[1]) == "--swtrace")) {
-        enable_hwdec(std::string(argv[1]) == "--hwdec");
         for (int i=1; i<argc; ++i) argv[i]=argv[i+1];
         --argc;
     }
@@ -309,10 +425,20 @@ int main(int argc, char** argv) {
     auto lastDisplay=Clock::now();
     uint64_t watchdogShown=0;
     unsigned reconnectAttempts=0;
+    auto lastInvalid=Clock::time_point::min();
     while (!stop && (play || Clock::now() - start < std::chrono::seconds(60))) {
         watchdog.tick();
         NDIlib_video_frame_v2_t video{};
         auto type = NDIlib_recv_capture_v3(receiver, &video, nullptr, nullptr, 100);
+        if(type==NDIlib_frame_type_video && play && !validDisplayFrame(video)) {
+            if(lastInvalid==Clock::time_point::min() || Clock::now()-lastInvalid>=std::chrono::seconds(5)) {
+                std::cerr<<"[display] dropping unsupported or malformed video frame, FourCC="
+                         <<static_cast<unsigned>(video.FourCC)<<'\n';
+                lastInvalid=Clock::now();
+            }
+            NDIlib_recv_free_video_v2(receiver,&video);
+            type=NDIlib_frame_type_none;
+        }
         if (type == NDIlib_frame_type_video) {
             lastVideo=Clock::now();
             reconnectAttempts=0;

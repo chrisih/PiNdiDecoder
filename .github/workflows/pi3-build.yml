@@ -61,6 +61,10 @@ jobs:
             readelf -h dist/pindi | grep AArch64
             readelf -d dist/pindi
             strip build/pindi-advanced-hx-render build/libpindi-advanced-hx-dmabuf.so
+            if [ -f build/libpindi-hwdec.so ]; then
+              strip build/libpindi-hwdec.so
+              install -m755 build/libpindi-hwdec.so dist/
+            fi
             python3 experiments/advanced-hx/package_ui.py build dist/webui.py
             cp README.md install.sh quiet-hdmi-boot.py dist/
             cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp

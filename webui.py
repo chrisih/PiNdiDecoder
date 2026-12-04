@@ -195,13 +195,9 @@ def cec_remote(stop):
         stop.wait(5)
 
 
-def advanced_service():
-    if not all((ADVANCED_RUNTIME/name).is_file()
-               for name in ("pindi-advanced-hx-receive","libndi_advanced.so.6")):
-        return None
+def release_tools():
     if not ADVANCED_RELEASE_TOOLS:
-        launcher=ADVANCED_RUNTIME/"service.py"
-        return launcher if launcher.is_file() else None
+        return None
     destination=ROOT/("advanced-tools-"+ADVANCED_RELEASE_ID)
     if not destination.is_dir():
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -211,7 +207,14 @@ def advanced_service():
                 tool.write_bytes(base64.b64decode(data,validate=True))
                 tool.chmod(0o700)
             stage.rename(destination)
-    return destination/"service.py"
+    return destination
+
+def advanced_service(tools):
+    if not all((ADVANCED_RUNTIME/name).is_file()
+               for name in ("pindi-advanced-hx-receive","libndi_advanced.so.6")):
+        return None
+    launcher=(tools or ADVANCED_RUNTIME)/"service.py"
+    return launcher if launcher.is_file() else None
 
 def service_main():
     saved=json.loads((ROOT/"selection.json").read_text())
@@ -220,8 +223,11 @@ def service_main():
     if not isinstance(source,str) or not source or profile not in profiles:
         raise ValueError("Invalid selection")
     env=os.environ.copy()
+    tools=release_tools()
+    if tools and (tools/"libpindi-hwdec.so").is_file():
+        env["PINDI_HWDEC_LIBRARY"]=str(tools/"libpindi-hwdec.so")
     if profile=="quality":
-        advanced=advanced_service()
+        advanced=advanced_service(tools)
         if advanced:
             python="/usr/bin/python3"
             env["PINDI_ADVANCED_RUNTIME"]=str(ADVANCED_RUNTIME)

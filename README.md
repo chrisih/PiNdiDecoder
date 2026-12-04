@@ -80,6 +80,19 @@ scanout confirmation and uses source delivery for pacing. On devices without
 the required atomic properties it keeps the legacy vblank path. Set
 `PINDI_DMABUF_ATOMIC=0` to select the legacy timing explicitly.
 
+### Standard playback profiles
+
+The Performance profile intentionally requests the sender's low-bandwidth
+stream (HX Low for an HX source). It trades resolution and bitrate for lower
+load. Use Quality for the full-bandwidth stream. The optional H.264 decoder
+hook is loaded only for Performance, explicit hardware decoding, or software
+tracing on supported 64-bit ARM glibc builds. Hardware decoding is selected
+only when Linux exposes an accessible V4L2 H.264 decoder. Other codecs use the
+SDK's normal decoder path. Standard playback does not require the hook.
+
+The player service uses systemd to restart after a watchdog exit. Use the
+service for unattended playback and ensure it can acquire the HDMI DRM device.
+
 ### TV remote over HDMI-CEC
 
 When the TV forwards Channel Up or Channel Down over HDMI-CEC, PiNdiDecoder

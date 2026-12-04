@@ -10,6 +10,9 @@ build, destination = map(Path, sys.argv[1:])
 source = Path(__file__).parent
 files = (source / "service.py", build / "pindi-advanced-hx-render",
          build / "libpindi-advanced-hx-dmabuf.so")
+hwdec = build / "libpindi-hwdec.so"
+if hwdec.is_file():
+    files += (hwdec,)
 assets = {path.name: base64.b64encode(path.read_bytes()).decode() for path in files}
 digest = hashlib.sha256(repr(assets).encode()).hexdigest()[:16]
 ui = (source.parents[1] / "webui.py").read_text(encoding="utf-8")

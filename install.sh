@@ -170,6 +170,9 @@ if [[ -n $stage ]]; then
   install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
 fi
 sudo systemctl enable --now avahi-daemon
+if [[ -f $tmp/player/libpindi-hwdec.so ]]; then
+  install_atomic 755 "$tmp/player/libpindi-hwdec.so" /usr/local/bin/libpindi-hwdec.so
+fi
 install_atomic 755 "$tmp/player/pindi" /usr/local/bin/pindi
 if ((wired)); then
   cfg=/boot/firmware/config.txt

@@ -33,11 +33,13 @@ using Send = int (*)(AVCodecContext*, const AVPacket*);
 using Receive = int (*)(AVCodecContext*, AVFrame*);
 using Flush = void (*)(AVCodecContext*);
 using DictSet = int (*)(AVDictionary**, const char*, const char*, int);
+using DictFree = void (*)(AVDictionary**);
 std::atomic<Open> originalOpen{nullptr};
 std::atomic<Send> originalSend{nullptr};
 std::atomic<Receive> originalReceive{nullptr};
 std::atomic<Flush> originalFlush{nullptr};
 std::atomic<DictSet> dictSet{nullptr};
+std::atomic<DictFree> dictFree{nullptr};
 std::atomic<const AVCodec*> selectedHardware{nullptr};
 std::atomic<AVCodecContext*> activeContext{nullptr};
 struct Counts {
@@ -117,15 +119,7 @@ int openCodec(AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
                 std::fprintf(stderr,"[hwdec] effective %s=%lld status=%d\n",key,static_cast<long long>(value),status);
             }
         }
-        if (local) {
-            using Free=void (*)(AVDictionary**);
-            auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
-            if (lib) {
-                auto freeDict=reinterpret_cast<Free>(dlsym(lib,"av_dict_free"));
-                if (freeDict) freeDict(&local);
-                dlclose(lib);
-            }
-        }
+        if(local) if(auto freeDict=dictFree.load()) freeDict(&local);
         return r;
     }
     AVDictionary* local=nullptr;
@@ -151,15 +145,7 @@ int openCodec(AVCodecContext* ctx,const AVCodec* codec,AVDictionary** options) {
             std::fprintf(stderr,"[swtrace] effective %s=%lld status=%d\n",key,static_cast<long long>(value),status);
         }
     }
-    if(local) {
-        using Free=void (*)(AVDictionary**);
-        auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
-        if(lib) {
-            auto freeDict=reinterpret_cast<Free>(dlsym(lib,"av_dict_free"));
-            if(freeDict) freeDict(&local);
-            dlclose(lib);
-        }
-    }
+    if(local) if(auto freeDict=dictFree.load()) freeDict(&local);
     return r;
 }
 int sendPacket(AVCodecContext* ctx,const AVPacket* packet) {
@@ -195,10 +181,8 @@ void flushCodec(AVCodecContext* ctx) {
     }
     originalFlush.load()(ctx);
 }
-constexpr int h264Id = 27; // AV_CODEC_ID_H264, FFmpeg ABI 61
 Lookup realLookup() {
     static auto fn = reinterpret_cast<Lookup>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
-    if (!fn) std::abort();
     return fn;
 }
 const AVCodec* hardware() {
@@ -209,9 +193,12 @@ const AVCodec* hardware() {
     return codec;
 }
 const AVCodec* byId(int id) {
-    if (forceHardware && id == h264Id) if (auto c = hardware()) return c;
-    auto fn = originalId.load();
-    return fn ? fn(id) : nullptr;
+    const auto fn=originalId.load();
+    const auto* codec=fn?fn(id):nullptr;
+    const auto byName=originalName.load();
+    if(forceHardware && codec && byName && codec==byName("h264"))
+        if(auto replacement=hardware()) return replacement;
+    return codec;
 }
 const AVCodec* byName(const char* name) {
     if (forceHardware && name && std::strcmp(name, "h264") == 0) if (auto c = hardware()) return c;
@@ -219,25 +206,51 @@ const AVCodec* byName(const char* name) {
     return fn ? fn(name) : nullptr;
 }
 }
-void enable_hwdec(bool hardware) {
+extern "C" void pindi_enable_hwdec(bool hardware) {
     forceHardware=hardware;
     trace=std::getenv("PINDI_HW_TRACE") && std::strcmp(std::getenv("PINDI_HW_TRACE"),"1")==0;
     packetTrace=std::getenv("PINDI_PACKET_TRACE") && std::strcmp(std::getenv("PINDI_PACKET_TRACE"),"1")==0;
     enabled.store(true);
     std::fprintf(stderr, "[hwdec] %s mode enabled\n",hardware?"experimental H264 lookup override":"software trace");
 }
-extern "C" void* dlsym(void* handle, const char* name) noexcept {
+extern "C" __attribute__((visibility("hidden"))) Lookup pindi_hwdec_real_lookup() {
+    return realLookup();
+}
+
+// glibc uses the caller's return address for RTLD_NEXT. Preserve x30 when
+// forwarding that case on AArch64, independently of compiler tail calls.
+asm(
+    ".text\n"
+    ".balign 4\n"
+    ".globl dlsym\n"
+    ".type dlsym, %function\n"
+    "dlsym:\n"
+    "hint #34\n"
+    "cmn x0, #1\n"
+    "b.ne pindi_hwdec_lookup\n"
+    "stp x0, x1, [sp, #-32]!\n"
+    "str x30, [sp, #16]\n"
+    "bl pindi_hwdec_real_lookup\n"
+    "mov x16, x0\n"
+    "ldr x30, [sp, #16]\n"
+    "ldp x0, x1, [sp], #32\n"
+    "cbz x16, 1f\n"
+    "br x16\n"
+    "1: mov x0, xzr\n"
+    "ret\n"
+    ".size dlsym, .-dlsym\n"
+);
+
+extern "C" __attribute__((visibility("hidden"))) void* pindi_hwdec_lookup(void* handle, const char* name) noexcept {
     auto lookup = realLookup();
+    if (!lookup) return nullptr;
     auto result = lookup(handle, name);
     if (!enabled.load() || !result) return result;
     if (std::strcmp(name,"avcodec_open2")==0) {
         originalOpen.store(reinterpret_cast<Open>(result));
-        auto lib=dlopen("libavutil.so.59",RTLD_LAZY|RTLD_NOLOAD);
-        if (lib) {
-            dictSet.store(reinterpret_cast<DictSet>(lookup(lib,"av_dict_set")));
-            optGet.store(reinterpret_cast<OptGet>(lookup(lib,"av_opt_get_int")));
-            dlclose(lib);
-        }
+        dictSet.store(reinterpret_cast<DictSet>(lookup(handle,"av_dict_set")));
+        dictFree.store(reinterpret_cast<DictFree>(lookup(handle,"av_dict_free")));
+        optGet.store(reinterpret_cast<OptGet>(lookup(handle,"av_opt_get_int")));
         return reinterpret_cast<void*>(&openCodec);
     }
     if (std::strcmp(name,"avcodec_send_packet")==0) {
