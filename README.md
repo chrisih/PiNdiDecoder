@@ -80,6 +80,19 @@ scanout confirmation and uses source delivery for pacing. On devices without
 the required atomic properties it keeps the legacy vblank path. Set
 `PINDI_DMABUF_ATOMIC=0` to select the legacy timing explicitly.
 
+### TV remote over HDMI-CEC
+
+When the TV forwards Channel Up or Channel Down over HDMI-CEC, PiNdiDecoder
+steps through the alphabetically sorted NDI sources and wraps at either end.
+It keeps the current playback profile and boot setting. Holding a key does not
+cycle repeatedly. HDMI-CEC must be enabled on the TV. Some TVs handle the
+channel keys locally, even with CEC enabled.
+
+The web service requires the Linux CEC input device and the optional
+`cec-ctl` utility (Debian package `v4l-utils`). It registers as
+`PiNdiDecoder` when the HDMI adapter has no logical CEC address.
+Set `PINDI_CEC=0` in the web service environment to disable remote input.
+
 ### GitHub release and local Advanced runtime
 
 Install or update the standard player through the usual GitHub release. The

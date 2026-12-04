@@ -7,6 +7,7 @@ from pathlib import Path
 import html
 import urllib.request, tempfile, hashlib, tarfile, shutil
 import base64
+import select, struct
 
 ROOT=Path("/var/lib/pindi")
 ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -105,6 +106,95 @@ def start_player(source,profile):
     tmp.write_text(json.dumps(state))
     tmp.replace(ROOT/"selection.json")
     ctl("restart",SERVICE)
+def discover_sources():
+    result=subprocess.run(["/usr/local/bin/pindi","--list"],capture_output=True,text=True,timeout=8,check=True)
+    return list(dict.fromkeys(source for source in result.stdout.splitlines() if source))
+
+
+def adjacent_source(sources,current,step):
+    ordered=sorted(set(sources),key=lambda name:(name.casefold(),name))
+    if not ordered:
+        return None
+    if current not in ordered:
+        return ordered[0 if step>0 else -1]
+    return ordered[(ordered.index(current)+step)%len(ordered)]
+
+
+def switch_cec_source(step):
+    sources=discover_sources()
+    with lock:
+        source=adjacent_source(sources,state["source"],step)
+        if source and source!=state["source"]:
+            start_player(source,state["profile"])
+            print(f"[CEC] Selected {source}",flush=True)
+
+
+# Linux input_event uses native time and alignment on both 32- and 64-bit Pi OS.
+CEC_INPUT_EVENT=struct.Struct("@llHHi")
+CEC_CHANNEL_STEP={0x192:1,0x193:-1}
+
+
+def cec_channel_steps(data):
+    for _,_,kind,key,value in CEC_INPUT_EVENT.iter_unpack(data):
+        if kind==1 and value==1 and key in CEC_CHANNEL_STEP:
+            yield CEC_CHANNEL_STEP[key]
+
+
+def cec_input_devices(controller):
+    inputs=[]
+    for adapter in sorted(Path("/dev").glob("cec[0-9]*")):
+        try:
+            dev=adapter.stat().st_rdev
+            parent=Path(f"/sys/dev/char/{os.major(dev)}:{os.minor(dev)}").resolve(strict=True).parent
+            events=sorted(parent.glob("rc/rc*/input*/event*"))
+            if not events:
+                continue
+            info=subprocess.run([controller,"-d",str(adapter)],capture_output=True,text=True,timeout=5,check=True)
+            unconfigured=any(
+                label.strip()=="Logical Addresses" and value.strip()=="0"
+                for label,_,value in (line.partition(":") for line in info.stdout.splitlines())
+            )
+            if unconfigured:
+                subprocess.run([controller,"-d",str(adapter),"--playback","--osd-name","PiNdiDecoder"],
+                               capture_output=True,text=True,timeout=8,check=True)
+            inputs.extend(Path("/dev/input")/event.name for event in events)
+        except (OSError,subprocess.SubprocessError) as error:
+            print(f"[CEC] {adapter}: {error}",flush=True)
+    return inputs
+
+
+def cec_remote(stop):
+    controller=shutil.which("cec-ctl")
+    if not controller:
+        return
+    while not stop.is_set():
+        handles=[]
+        try:
+            for device in cec_input_devices(controller):
+                handles.append(device.open("rb",buffering=0))
+            if handles:
+                print("[CEC] Listening for channel up/down",flush=True)
+            while handles and not stop.is_set():
+                readable,_,_=select.select(handles,[],[],1)
+                for handle in readable:
+                    data=handle.read(16*CEC_INPUT_EVENT.size)
+                    if not data:
+                        handles.remove(handle)
+                        handle.close()
+                        continue
+                    for step in cec_channel_steps(data):
+                        try:
+                            switch_cec_source(step)
+                        except (OSError,ValueError,subprocess.SubprocessError) as error:
+                            print(f"[CEC] Source switch failed: {error}",flush=True)
+        except (OSError,ValueError) as error:
+            print(f"[CEC] Input unavailable: {error}",flush=True)
+        finally:
+            for handle in handles:
+                handle.close()
+        stop.wait(5)
+
+
 def advanced_service():
     if not all((ADVANCED_RUNTIME/name).is_file()
                for name in ("pindi-advanced-hx-receive","libndi_advanced.so.6")):
@@ -283,8 +373,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path=="/sources":
             try:
-                result=subprocess.run(["/usr/local/bin/pindi","--list"],capture_output=True,text=True,timeout=8,check=True)
-                self.reply(200,json.dumps(result.stdout.splitlines()),"application/json")
+                self.reply(200,json.dumps(discover_sources()),"application/json")
             except (subprocess.SubprocessError,OSError):
                 self.reply(503,"[]","application/json")
             return
@@ -365,13 +454,17 @@ def shutdown(signum,frame):
 signal.signal(signal.SIGTERM,shutdown)
 install_unit()
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
+cec_stop=threading.Event()
 try:
     resume=ROOT/"resume-after-update"
     if resume.exists():
         resume.unlink()
         if state["source"]: start_player(state["source"],state["profile"])
+    if os.environ.get("PINDI_CEC")!="0":
+        threading.Thread(target=cec_remote,args=(cec_stop,),daemon=True).start()
     server.serve_forever()
 except KeyboardInterrupt: pass
 finally:
+    cec_stop.set()
     server.server_close()
 
