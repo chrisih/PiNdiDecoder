@@ -43,7 +43,7 @@ if ((wired && !check)); then
 fi
 if ((!check)); then
   sudo apt-get update
-  packages=(curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 libdrm2 python3)
+  packages=(curl ca-certificates avahi-daemon libavahi-client3 libavahi-common3 libdrm2 python3 v4l-utils)
   if [[ ${VERSION_CODENAME:-} == trixie ]]; then
     packages+=(libavcodec61 libavutil59)
     if [[ -n $advanced_sdk ]]; then packages+=(ffmpeg); fi
