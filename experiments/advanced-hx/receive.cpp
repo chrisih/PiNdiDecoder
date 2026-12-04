@@ -113,9 +113,9 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
         if(service && Clock::now()>=nextStats) {
             NDIlib_recv_performance_t dropped{};
             NDIlib_recv_get_performance(receiver,nullptr,&dropped);
-            std::fprintf(stderr,"receiver_stats packets=%u sdk_video_drops=%lld queue_video=%zu\n",
-                         count,(long long)dropped.video_frames,output.depth());
-            nextStats=Clock::now()+std::chrono::seconds(1);
+            std::fprintf(stderr,"receiver_stats packets=%u sdk_video_drops=%lld queue_video=%zu connections=%d\n",
+                         count,(long long)dropped.video_frames,output.depth(),NDIlib_recv_get_no_connections(receiver));
+            nextStats=Clock::now()+std::chrono::milliseconds(200);
         }
         if(Clock::now()>=nextKeyframeRequest && NDIlib_recv_get_no_connections(receiver)>0) {
             std::fprintf(stderr,"requested_keyframe_no_video\n");

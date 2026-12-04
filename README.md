@@ -66,7 +66,12 @@ from its vendor.
 The Quality service starts with DMA-BUF if the module is installed. It loads the
 module only in its FFmpeg subprocess. The module imports the decoder capture
 buffers into DRM and returns them to V4L2 after a later buffer is scanned out.
-If the direct pipeline fails, the supervisor starts the NV12 copy pipeline.
+If direct output fails to start, the supervisor can still try NV12 copy.
+After direct playback starts, a video or HDMI stall triggers a short HX Low
+probe without opening HDMI. If the probe receives video, one replacement
+Advanced receiver is prepared while the current output still owns HDMI. The
+supervisor hands HDMI to the replacement DMA-BUF pipeline once a keyframe is
+ready. If recovery fails or the replacement stalls, it falls back to HX Low.
 Set `PINDI_DMABUF=0` in the service environment to select the copy pipeline
 explicitly. The standard build and HX Low have no dependency on the module.
 
@@ -102,6 +107,9 @@ needed. Use `--standard-sdk ARCHIVE_OR_DIR` to supply it locally instead.
 Supply the separately obtained Advanced SDK with `--advanced-sdk ARCHIVE_OR_DIR`.
 The installer lets you review the vendor license for each archive, builds the
 Advanced receiver locally and installs its library separately.
+Rebuild an existing Advanced receiver with the release installer to enable the
+fast connection-aware stall detection. The Web UI update installs the supervisor
+and output modules, while the locally linked receiver is built by the installer.
 
 ```sh
 bash install.sh --advanced-sdk /path/to/Install_NDI_Advanced_SDK_v6_Linux.tar.gz
