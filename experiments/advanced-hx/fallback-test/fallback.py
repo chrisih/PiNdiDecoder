@@ -87,14 +87,14 @@ def render(child, rate):
     return player
 
 
-def first_output(player, marker, seconds):
+def first_output(player, marker, seconds, failure="no HDMI frames before deadline"):
     deadline = CLOCK() + seconds
     while CLOCK() < deadline and player.process.poll() is None:
         for line in player.drain():
             if marker(line):
                 return line
         time.sleep(0.025)
-    raise RuntimeError("no HDMI frames before deadline")
+    raise RuntimeError(failure)
 
 
 def low_player(source):
@@ -104,6 +104,22 @@ def low_player(source):
     )
     log(f"HX Low started pid={low.process.pid}")
     return low
+
+
+def probe_low(source):
+    probe = Child(
+        ["stdbuf", "-oL", "/usr/local/bin/pindi", "--diag", source],
+        env=dict(os.environ, PINDI_BANDWIDTH="low"), merge=True,
+    )
+    try:
+        log(f"HX Low headless probe started pid={probe.process.pid}")
+        def has_video(line):
+            return bool(match := re.search(r"\bsdk_received=(\d+)", line)) and int(match[1]) > 0
+
+        result = first_output(probe, has_video, 6, "HX Low probe received no video")
+        log(f"HX Low headless probe confirmed video {result}")
+    finally:
+        probe.stop()
 
 
 def dmabuf(line):
@@ -116,7 +132,7 @@ def low_output(line):
 
 def wait_for_outage(high, player, seconds):
     packets = 0
-    last_packet = CLOCK()
+    last_packet = last_display = CLOCK()
     connections = 0
     last_stats = 0.0
     deadline = CLOCK() + seconds
@@ -130,13 +146,17 @@ def wait_for_outage(high, player, seconds):
                 if current != packets:
                     packets, last_packet = current, last_stats
         for line in player.drain():
-            if not dmabuf(line):
+            if dmabuf(line):
+                last_display = CLOCK()
+            else:
                 log(f"DMA-BUF {line}")
         now = CLOCK()
         if high.process.poll() is not None or player.process.poll() is not None:
             return "Advanced pipeline exited"
         if packets and connections > 0 and now-last_stats < 0.7 and now-last_packet >= 1.0:
             return f"video silence={now-last_packet:.3f}s connections={connections} packets={packets}"
+        if packets and now-last_packet < 0.7 and now-last_display >= 1.0:
+            return f"DMA-BUF output stalled={now-last_display:.3f}s while H.264 packets still arrive"
         time.sleep(0.025)
     return None
 
@@ -151,30 +171,36 @@ def main():
     if outage is None:
         log("No qualifying outage")
         return 2
-    log(f"Fallback triggered: {outage}")
-    high.stop()
-    player.stop()
-    low = low_player(source)
-    log(f"HX Low displaying {first_output(low, low_output, 12)}")
-    candidate = receiver(source)
-    recovered = None
+    log(f"Recovery triggered: {outage}")
     try:
+        probe_low(source)
+    except (OSError, RuntimeError) as err:
+        log(f"HX Low probe failed: {err}")
+        return 3
+
+    candidate = recovered = None
+    try:
+        candidate = receiver(source)
         rate = ready(candidate)
-        log(f"New receiver pid={candidate.process.pid} has H.264 keyframe while HX Low is active")
-        low.stop()
+        log(f"New receiver pid={candidate.process.pid} has H.264 keyframe")
+        high.stop()
+        player.stop()
+        log("Old DMA-BUF pipeline released HDMI")
         recovered = render(candidate, rate)
         log(f"New HX High DMA-BUF displaying {first_output(recovered, dmabuf, 10)}")
         later = wait_for_outage(candidate, recovered, 12)
         if later:
             raise RuntimeError(later)
         log("Recovered HX High observed for 12 seconds")
-    except RuntimeError as err:
+    except (OSError, RuntimeError) as err:
         log(f"HX High recovery failed: {err}")
-        candidate.stop()
+        if candidate:
+            candidate.stop()
         if recovered:
             recovered.stop()
-        if low.process.poll() is not None:
-            low = low_player(source)
+        high.stop()
+        player.stop()
+        low = low_player(source)
         log(f"HX Low displaying after recovery failure {first_output(low, low_output, 12)}")
         time.sleep(8)
         return 3
