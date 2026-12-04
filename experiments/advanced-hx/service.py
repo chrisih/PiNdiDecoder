@@ -31,10 +31,15 @@ class UnsupportedOutput(Exception):
     pass
 
 
+class SuspectedLicenseExpiry(Exception):
+    pass
+
+
 def play(source, direct=False):
     stop = threading.Event()
     ready = queue.Queue(maxsize=1)
     unsupported = threading.Event()
+    license_suspected = threading.Event()
     children = []
     metrics = {"packets": 0, "sdk_video_drops": 0, "frames": 0, "queue_video": 0, "max_update_ns": 0}
 
@@ -45,6 +50,11 @@ def play(source, direct=False):
         match = STREAM.fullmatch(line)
         if match:
             ready.put_nowait(match.groups())
+        elif line.startswith("receiver_event "):
+            fields = dict(item.split("=", 1) for item in line.split()[1:] if "=" in item)
+            if fields.get("license_suspected") == "1":
+                license_suspected.set()
+            print("[advanced receiver]", line, flush=True)
         elif line.startswith("receiver_stats "):
             metrics.update((k, int(v)) for k, v in
                            (item.split("=") for item in line.split()[1:]))
@@ -139,10 +149,14 @@ def play(source, direct=False):
         last_time = last_frame_time = time.monotonic()
         last_packets = last_frames = 0
         while not stop.wait(1):
+            if license_suspected.is_set():
+                raise SuspectedLicenseExpiry("evaluation expiry suspected; SDK license error not confirmed")
             if any(child.poll() is not None for child in children):
                 for child, reader in ((receiver, receiver_thread), (renderer, renderer_thread)):
                     if child.poll() is not None:
                         reader.join(timeout=0.25)
+                if license_suspected.is_set():
+                    raise SuspectedLicenseExpiry("evaluation expiry suspected; SDK license error not confirmed")
                 if unsupported.is_set():
                     raise UnsupportedOutput("unsupported source format or HDMI mode")
                 raise RuntimeError("Advanced HX pipeline exited")
@@ -183,6 +197,10 @@ if __name__ == "__main__":
             except (OSError, RuntimeError) as error:
                 print(f"[advanced] DMA-BUF failed: {error}; using NV12 copy", flush=True)
         sys.exit(play(source))
+    except SuspectedLicenseExpiry as error:
+        print(f"[advanced] {error}; falling back to HX Low", file=sys.stderr, flush=True)
+        player = "/usr/local/bin/pindi"
+        os.execve(player, [player, "--diag", "--performance", sys.argv[1]], dict(os.environ, PINDI_BANDWIDTH="low"))
     except UnsupportedOutput as error:
         print(f"[advanced] {error}; using standard HX High", file=sys.stderr, flush=True)
         player = "/usr/local/bin/pindi"
