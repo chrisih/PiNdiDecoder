@@ -399,7 +399,8 @@ int main(int argc,char** argv) {
                 ctx->codec_tag=expectedFourcc;
                 ctx->width=1920;ctx->height=1080;ctx->thread_count=4;
                 ctx->thread_type=frameThreads?FF_THREAD_FRAME:FF_THREAD_SLICE;
-                ctx->flags|=AV_CODEC_FLAG_LOW_DELAY;
+                // FFmpeg disables frame threading when LOW_DELAY is set and falls back to a single thread.
+                if(!frameThreads) ctx->flags|=AV_CODEC_FLAG_LOW_DELAY;
                 if(directRender) {
                     ctx->opaque=&output;
                     ctx->get_buffer2=getBuffer;
@@ -411,6 +412,8 @@ int main(int argc,char** argv) {
                          <<" threads="<<ctx->thread_count<<" ready_limit="<<output.queueLimit
                          <<" drain="<<drain<<" dr1="<<directRender<<" slots="<<output.slotCount
                          <<" fourcc="<<fourccText(expectedFourcc)<<'\n';
+                if(threaded(codec,frameThreads) && !(active&(frameThreads?FF_THREAD_FRAME:FF_THREAD_SLICE)))
+                    std::cerr<<"warning: FFmpeg did not activate "<<mode<<" threading; decoding is single-threaded\n";
                 display=std::make_unique<Display>(1920,1080,video.frame_rate_N,video.frame_rate_D,
                                                   output.padded,drmFmt,output.slotCount);
                 output.display=display.get();
@@ -443,10 +446,14 @@ int main(int argc,char** argv) {
                 NDIlib_recv_get_queue(receiver,&queue);
                 const auto n=frames-last;
                 const auto shown=output.shown.load();
+                // Frames that never reached HDMI: dropped by the SDK, skipped by the drain loop or replaced in the ready queue.
+                const int64_t lost=dropped.video_frames+staleDropped+output.replaced.load();
+                const int64_t offered=static_cast<int64_t>(frames)+dropped.video_frames+staleDropped;
                 std::cout<<"fps="<<1000*n/millis(now-report)<<" frames="<<frames<<" sdk_video_drops="<<dropped.video_frames
                          <<" queue_video="<<queue.video_frames<<" stale_dropped="<<staleDropped
                          <<" display_fps="<<1000*(shown-lastShown)/millis(now-report)<<" shown="<<shown
                          <<" decode_ms="<<(n?decode/n:0.0)<<" ready_replaced="<<output.replaced.load()
+                         <<" lost_total="<<lost<<" lost_pct="<<(offered>0?100.0*lost/offered:0.0)
                          <<" peak_ready="<<output.peakQueue<<" direct_allocations="<<output.allocations
                          <<" dr1="<<directRender;
                 if(!directRender)

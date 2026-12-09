@@ -30,7 +30,13 @@ sudo ./build/pindi-advanced-speedhq slice 'Exact NDI source name'
 `--check` reports whether the SpeedHQ decoder supports slice or frame threads.
 It fails (exit status 3) without slice threads, which FFmpeg adds in 7.1;
 older versions decode SpeedHQ on one thread. Frame threading with N threads
-delays output by up to N − 1 frames, so `slice` is the low-latency choice.
+delays output by N − 1 frames, because FFmpeg returns the first picture only
+once every thread has work. `slice` is therefore the low-latency choice and
+`frame` the throughput choice. The player sets `AV_CODEC_FLAG_LOW_DELAY` only
+for `slice`: FFmpeg refuses frame threading together with that flag and
+silently falls back to one thread. The `decoder` line reports the threading
+FFmpeg really activated (`active=`, `threads=`), and the player warns when it
+differs from the request.
 
 Settings:
 
@@ -47,7 +53,17 @@ The player logs the source format before it opens HDMI and exits with status 3
 for other formats, sizes or interlaced video. It exits after five seconds
 without video or HDMI updates so the service can restart it. The `fps=` line
 reports `queue_video`, `stale_dropped` and the local frame age (`age_*_ms`)
-from SDK hand-over to the completed plane update.
+from SDK hand-over to the completed plane update. The age excludes the time a
+frame waited in the SDK queue, so read it together with `queue_video`. In
+`frame` mode `decode_ms` is only the time the main thread waited for the oldest
+frame, not the decode time of one frame.
+
+A frame can be lost in three places: in the SDK queue (`sdk_video_drops`) and
+by the drain loop (`stale_dropped`), both before the decoder, and by the ready
+queue after it (`ready_replaced`). `lost_total` is their sum and `lost_pct` its
+share of all frames offered (decoded + `sdk_video_drops` + `stale_dropped`).
+To compare `slice` and `frame`, run each for a few minutes and compare
+`display_fps`, `age_p50_ms` / `age_p95_ms` and `lost_pct`.
 
 On a Pi 3B, the earlier three-frame queue with frame threading gave 29.83
 HDMI fps over 63 seconds at about 263 Mbit/s, with no SDK video drops and no

@@ -96,7 +96,9 @@ check fails and Full NDI uses the standard player. `install.sh --advanced-sdk`
 builds the player when libdrm and libavcodec development files are available.
 See [experiments/speedhq/README.md](experiments/speedhq/README.md) for its
 settings. `PINDI_SPEEDHQ_THREADS` (`slice` by default, or `frame`) selects the
-threading mode used by the service.
+threading mode used by the service. `frame` decodes several frames in parallel
+for more throughput but delays every picture by three frames; compare the modes
+with `display_fps`, `age_p50_ms` and `lost_pct` in the `fps=` line.
 
 ### Latency metrics
 
