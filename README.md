@@ -96,7 +96,7 @@ The Quality service selects the player by source format:
 | Source | Player |
 |---|---|
 | H.264 (HX), progressive 1080p | Advanced HX pipeline (DMA-BUF or NV12 copy) |
-| SpeedHQ (Full NDI) | standard player (`--hwdec --play`); `pindi-advanced-speedhq` only if enabled and `--check` succeeds |
+| SpeedHQ (Full NDI) | ISP (1080p progressive, NV12); standard player if unavailable or unsupported |
 | Other formats or interlaced | standard player (`--hwdec --play`) |
 
 The direct SpeedHQ player is opt-in (`PINDI_FULL_NDI_PLAYER=speedhq`, see
@@ -114,13 +114,13 @@ with `display_fps`, `age_p50_ms` and `lost_pct` in the `fps=` line.
 ### Optional playback paths
 
 By default the Quality service keeps the established playback paths: the FFmpeg
-DMA-BUF module (or NV12 copy) for HX and the standard player for Full NDI. Two
+DMA-BUF module (or NV12 copy) for HX and the SDK-to-ISP player for Full NDI. Two
 newer paths are opt-in and selected with environment variables of the service:
 
 | Variable | Values | Effect |
 |---|---|---|
 | `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
-| `PINDI_FULL_NDI_PLAYER` | `standard` (default), `speedhq` | `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
+| `PINDI_FULL_NDI_PLAYER` | `isp` (default), `standard`, `speedhq` | The ISP uses NV12 (4:2:0). Select `standard` to bypass it. `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
 | `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
 
 Unknown values are ignored with a warning in the journal, and the service logs

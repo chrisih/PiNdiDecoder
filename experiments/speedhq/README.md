@@ -11,7 +11,7 @@ frame replaces it. Before decoding, the player drains the SDK queue and decodes
 only the newest frame. The Quality service starts it as `pindi-advanced-speedhq`
 for Full NDI sources only when `PINDI_FULL_NDI_PLAYER=speedhq` is set and
 `--check` succeeds (see "Optional playback paths" in the main README);
-otherwise the standard player plays them. `PINDI_SPEEDHQ_THREADS=slice|frame`
+The default Full NDI path uses the ISP when available. `PINDI_SPEEDHQ_THREADS=slice|frame`
 selects the threading mode the service passes to the player.
 
 Build on an ARM64 Pi with the authorized Standard and Advanced NDI SDK
