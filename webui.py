@@ -226,6 +226,13 @@ def service_main():
         raise ValueError("Invalid selection")
     env=os.environ.copy()
     tools=release_tools()
+    if tools and env.get("PINDI_AUDIO")!="0":
+        audio=tools/"pindi-hdmi-audio"
+        if audio.is_file():
+            try:
+                subprocess.Popen([audio,source,str(os.getpid())],env=env)
+            except OSError as error:
+                print(f"HDMI audio unavailable: {error}",file=sys.stderr,flush=True)
     if tools and (tools/"libpindi-hwdec.so").is_file():
         env["PINDI_HWDEC_LIBRARY"]=str(tools/"libpindi-hwdec.so")
     if profile=="quality":

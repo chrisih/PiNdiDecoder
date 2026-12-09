@@ -49,6 +49,7 @@ if ((!check)); then
     if [[ -n $advanced_sdk ]]; then packages+=(ffmpeg); fi
   fi
   if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils pkg-config libdrm-dev); fi
+  if [[ ${VERSION_CODENAME:-} == trixie ]]; then packages+=(libasound2t64); else packages+=(libasound2); fi
   sudo apt-get install -y "${packages[@]}"
   if [[ -n $advanced_sdk ]] && ! sudo apt-get install -y libavcodec-dev libavutil-dev; then
     echo "Warning: optional SpeedHQ development packages unavailable; continuing with HX." >&2

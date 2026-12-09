@@ -8,7 +8,7 @@ from pathlib import Path
 
 build, destination = map(Path, sys.argv[1:])
 source = Path(__file__).parent
-files = (source / "service.py", build / "pindi-advanced-hx-render",
+files = (source / "service.py", build / "pindi-hdmi-audio", build / "pindi-advanced-hx-render",
          build / "libpindi-advanced-hx-dmabuf.so")
 hwdec = build / "libpindi-hwdec.so"
 if hwdec.is_file():
