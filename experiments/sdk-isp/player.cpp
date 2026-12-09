@@ -1,5 +1,6 @@
 #include "direct_player.hpp"
 #include <iostream>
+#include <charconv>
 #include <stdexcept>
 #include <vector>
 
@@ -69,7 +70,7 @@ struct Isp {
         for (auto& s:isp.slots) if (s.data==v->p_data) { s.busy=false; return true; }
         return false;
     }
-    unsigned dequeue(v4l2_buf_type type,v4l2_plane& p) {
+    v4l2_buffer dequeue(v4l2_buf_type type,v4l2_plane& p) {
         auto b=buffer(type,0,p);
         auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
         while (ioctl(fd,VIDIOC_DQBUF,&b)<0) {
@@ -78,12 +79,18 @@ struct Isp {
             std::this_thread::sleep_for(std::chrono::microseconds(300));
         }
         if (b.flags&V4L2_BUF_FLAG_ERROR) throw std::runtime_error("ISP marked frame invalid");
-        return b.index;
+        return b;
     }
 };
 }
 int main(int argc,char** argv) try {
-    if (argc!=2 || !NDIlib_initialize()) return 2;
+    int seconds=30;
+    if (argc==3) {
+        const auto end=argv[2]+std::strlen(argv[2]);
+        const auto result=std::from_chars(argv[2],end,seconds);
+        if (result.ec!=std::errc{} || result.ptr!=end || seconds<1 || seconds>3600) return 2;
+    }
+    if ((argc!=2 && argc!=3) || !NDIlib_initialize()) return 2;
     Isp isp;
     isp.setup(input,V4L2_PIX_FMT_UYVY,12);
     isp.setup(capture,V4L2_PIX_FMT_NV12,4);
@@ -99,6 +106,7 @@ int main(int argc,char** argv) try {
     hx_direct::DrmNv12Output hdmi;
     using Clock=std::chrono::steady_clock;
     auto deadline=Clock::now()+std::chrono::seconds(8), start=deadline;
+    std::vector<double> ages;
     unsigned shown=0, submitted=0; int previous=-1;
     std::vector<NDIlib_video_frame_v2_t> pending(isp.slots.size());
     auto drain=[&](void*) {
@@ -106,12 +114,13 @@ int main(int argc,char** argv) try {
         for (auto& frame:pending) if (frame.p_data) NDIlib_recv_free_video_v2(rx,&frame);
     };
     std::unique_ptr<void,decltype(drain)> cleanup(&isp,drain);
-    while (!shown || Clock::now()-start<std::chrono::seconds(30)) {
+    while (!shown || Clock::now()-start<std::chrono::seconds(seconds)) {
         NDIlib_video_frame_v2_t v{};
         if (NDIlib_recv_capture_v3(rx,&v,nullptr,nullptr,200)!=NDIlib_frame_type_video) {
             if (Clock::now()>deadline) throw std::runtime_error("source silent");
             continue;
         }
+        const auto received=Clock::now();
         auto freeFrame=[&](void*){NDIlib_recv_free_video_v2(rx,&v);};
         std::unique_ptr<void,decltype(freeFrame)> hold(&v,freeFrame);
         deadline=Clock::now()+std::chrono::seconds(3);
@@ -126,6 +135,9 @@ int main(int argc,char** argv) try {
         }
         v4l2_plane p{};
         auto b=isp.buffer(input,i,p);
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(received.time_since_epoch()).count();
+        b.timestamp.tv_sec=us/1000000;
+        b.timestamp.tv_usec=us%1000000;
         p.length=isp.slots[i].length; p.bytesused=isp.stride*1080;
         control(isp.fd,VIDIOC_QBUF,&b);
         pending[i]=v;
@@ -133,14 +145,19 @@ int main(int argc,char** argv) try {
         if (++submitted==1) for (auto type:{input,capture}) control(isp.fd,VIDIOC_STREAMON,&type);
         if (submitted<3) continue;
         v4l2_plane out{};
-        auto index=isp.dequeue(capture,out);
-        auto& done=pending.at(isp.dequeue(input,p));
+        auto captured=isp.dequeue(capture,out);
+        auto index=captured.index;
+        auto& done=pending.at(isp.dequeue(input,p).index);
         NDIlib_recv_free_video_v2(rx,&done);
         done={};
         auto ready=isp.buffer(capture,index,out);
         uint32_t fb{};
         if (!hdmi.ensureImported(isp.fd,isp.nv12,ready,fb) || !hdmi.present(fb))
             throw std::runtime_error("NV12 import or HDMI presentation failed");
+        const auto completed=Clock::now();
+        const auto stamp=std::chrono::seconds(captured.timestamp.tv_sec)+std::chrono::microseconds(captured.timestamp.tv_usec);
+        if ((captured.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK)==V4L2_BUF_FLAG_TIMESTAMP_COPY && stamp.count()>0 && stamp<=completed.time_since_epoch())
+            ages.push_back(std::chrono::duration<double,std::milli>(completed.time_since_epoch()-stamp).count());
         if (previous>=0) {
             v4l2_plane old{};
             auto recycle=isp.buffer(capture,previous,old);
@@ -152,5 +169,10 @@ int main(int argc,char** argv) try {
     NDIlib_recv_get_performance(rx,&total,&drops);
     std::cout<<"shown="<<shown<<" fps="<<shown/std::chrono::duration<double>(Clock::now()-start).count()
              <<" sdk_total="<<total.video_frames<<" sdk_drops="<<drops.video_frames<<"\n";
+    std::sort(ages.begin(),ages.end());
+    std::cout<<"age_samples="<<ages.size();
+    if (!ages.empty()) std::cout<<" age_p50_ms="<<ages[(ages.size()-1)/2]
+                                <<" age_p95_ms="<<ages[(95*ages.size()+99)/100-1];
+    std::cout<<"\n";
     return 0;
 } catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
