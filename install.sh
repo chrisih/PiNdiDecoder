@@ -48,8 +48,11 @@ if ((!check)); then
     packages+=(libavcodec61 libavutil59)
     if [[ -n $advanced_sdk ]]; then packages+=(ffmpeg); fi
   fi
-  if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils pkg-config libdrm-dev libavcodec-dev libavutil-dev); fi
+  if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils pkg-config libdrm-dev); fi
   sudo apt-get install -y "${packages[@]}"
+  if [[ -n $advanced_sdk ]] && ! sudo apt-get install -y libavcodec-dev libavutil-dev; then
+    echo "Warning: optional SpeedHQ development packages unavailable; continuing with HX." >&2
+  fi
 fi
 tmp=$(mktemp -d)
 was_running=0

@@ -299,7 +299,9 @@ int main(int argc,char** argv) {
         std::cout<<"speedhq_decoder="<<(codec?"available":"missing")
                  <<" slice_threads="<<threaded(codec,false)<<" frame_threads="<<threaded(codec,true)
                  <<" libavcodec="<<(version>>16)<<'.'<<((version>>8)&0xff)<<'\n';
-        return codec && (threaded(codec,false) || enabled("PINDI_SPEEDHQ_ALLOW_SINGLE")) ? 0 : unsupportedExit;
+        const char* requested=std::getenv("PINDI_SPEEDHQ_THREADS");
+        const bool checkFrame=requested && std::strcmp(requested,"frame")==0;
+        return codec && (threaded(codec,checkFrame) || enabled("PINDI_SPEEDHQ_ALLOW_SINGLE")) ? 0 : unsupportedExit;
     }
     if(argc!=3 || (mode!="frame" && mode!="slice")) {
         std::cerr<<"Usage: pindi-advanced-speedhq frame|slice SOURCE | pindi-advanced-speedhq --check\n";
@@ -440,8 +442,8 @@ int main(int argc,char** argv) {
             if(shownNow!=shownSeen) { shownSeen=shownNow; lastShownChange=now; }
             check(now-lastShownChange<std::chrono::seconds(5),"HDMI output stalled while video is decoded");
             if(now-report>=std::chrono::seconds(1)) {
-                NDIlib_recv_performance_t dropped{};
-                NDIlib_recv_get_performance(receiver,nullptr,&dropped);
+                NDIlib_recv_performance_t total{}, dropped{};
+                NDIlib_recv_get_performance(receiver,&total,&dropped);
                 NDIlib_recv_queue_t queue{};
                 NDIlib_recv_get_queue(receiver,&queue);
                 const auto n=frames-last;
@@ -449,7 +451,7 @@ int main(int argc,char** argv) {
                 // Frames that never reached HDMI: dropped by the SDK, skipped by the drain loop or replaced in the ready queue.
                 const int64_t lost=dropped.video_frames+staleDropped+output.replaced.load();
                 const int64_t offered=static_cast<int64_t>(frames)+dropped.video_frames+staleDropped;
-                std::cout<<"fps="<<1000*n/millis(now-report)<<" frames="<<frames<<" sdk_video_drops="<<dropped.video_frames
+                std::cout<<"fps="<<1000*n/millis(now-report)<<" frames="<<frames<<" sdk_video_total="<<total.video_frames<<" sdk_video_drops="<<dropped.video_frames
                          <<" queue_video="<<queue.video_frames<<" stale_dropped="<<staleDropped
                          <<" display_fps="<<1000*(shown-lastShown)/millis(now-report)<<" shown="<<shown
                          <<" decode_ms="<<(n?decode/n:0.0)<<" ready_replaced="<<output.replaced.load()

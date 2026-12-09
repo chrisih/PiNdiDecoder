@@ -474,7 +474,7 @@ def forward_player_output(child, start_silence=FULL_NDI_START_SILENCE_S, run_sil
 def play_speedhq(source, threads):
     """Run the experimental SpeedHQ player; returns only when the standard player should take over."""
     player = BUNDLE / "pindi-advanced-speedhq"
-    env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE), PINDI_SPEEDHQ_THREADS=threads)
     if os.access(player, os.X_OK):
         try:
             check = subprocess.run([player, "--check"], env=env, stdout=subprocess.PIPE,
@@ -492,7 +492,7 @@ def play_speedhq(source, threads):
                     sys.exit(status)
                 print("[advanced] SpeedHQ player rejected the source format", flush=True)
             else:
-                print("[advanced] SpeedHQ decoder lacks slice threads (FFmpeg 7.1 needed)", flush=True)
+                print(f"[advanced] SpeedHQ decoder unavailable for {threads} threading", flush=True)
         except (OSError, subprocess.TimeoutExpired) as error:
             print(f"[advanced] SpeedHQ player unavailable: {error}", flush=True)
     else:
