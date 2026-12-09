@@ -26,7 +26,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e GITHUB_SHA -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
-            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev pkg-config python3
+            apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev libasound2-dev pkg-config python3
             mkdir -p /tmp/ndi
             curl --fail --location --retry 3 "$NDI_SDK_URL" -o /tmp/ndi/sdk.tar.gz
             tar -xf /tmp/ndi/sdk.tar.gz -C /tmp/ndi
@@ -60,7 +60,7 @@ jobs:
             file dist/pindi
             readelf -h dist/pindi | grep AArch64
             readelf -d dist/pindi
-            strip build/pindi-advanced-hx-render build/libpindi-advanced-hx-dmabuf.so
+            strip build/pindi-hdmi-audio build/pindi-advanced-hx-render build/libpindi-advanced-hx-dmabuf.so
             if [ -f build/libpindi-hwdec.so ]; then
               strip build/libpindi-hwdec.so
               install -m755 build/libpindi-hwdec.so dist/

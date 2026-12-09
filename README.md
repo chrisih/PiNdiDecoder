@@ -1,6 +1,6 @@
 # PiNdiDecoder
 
-Experimental video-only NDI receiver for Raspberry Pi 3B/3B+. Target: 1080p30 HDMI from NDI Screen Capture HX. Audio is out of scope.
+Experimental NDI receiver for Raspberry Pi 3B/3B+. Target: 1080p30 HDMI from NDI Screen Capture HX. The managed player also outputs stereo HDMI audio.
 
 ## First milestone
 Measure native SDK receive performance before implementing DRM/KMS rendering. No hardware acceleration or 30 FPS performance is guaranteed.
@@ -28,7 +28,7 @@ Use wired LAN and configure the source for 1080p30. CPU percentage uses 100% per
 The workflow targets Raspberry Pi OS Lite 64-bit Bookworm, using Debian Bookworm ARM64 and Cortex-A53 flags (-O3, LTO). Set Settings > Secrets and variables > Actions > Variables > NDI_SDK_URL to an authorized tar archive containing the extracted SDK headers and compatible ARM64 shared library. Self-extracting installers must be unpacked first. Use a trusted SDK source and verify its license and Pi 3 compatibility. The artifact contains the executable and README, not the SDK runtime. Install the matching NDI runtime on the Pi separately. Download the artifact from Actions, unpack it and run ./pindi --list. A successful CI build does not verify playback performance or runtime CPU compatibility.
 
 ## Experimental HDMI playback
-Install libdrm2 on the Pi (libdrm-dev and pkg-config for local builds). On Raspberry Pi OS Lite with full KMS and a connected HDMI display, run `sudo pindi --play "exact source name"`. Ctrl-C stops playback. The original 60-second benchmark is unchanged. The renderer uses two UYVY dumb buffers, a black primary framebuffer and a hardware overlay plane; it copies each frame once and waits for vblank. No RGB fallback, audio, reconnect or resolution-change support yet. Requires DRM master and a compatible overlay. Hardware testing is pending.
+Install libdrm2 on the Pi (libdrm-dev and pkg-config for local builds). On Raspberry Pi OS Lite with full KMS and a connected HDMI display, run `sudo pindi --play "exact source name"`. Ctrl-C stops playback. The original 60-second benchmark is unchanged. The renderer uses two UYVY dumb buffers, a black primary framebuffer and a hardware overlay plane; it copies each frame once and waits for vblank. Direct CLI video playback does not start the service audio helper. Requires DRM master and a compatible overlay. Hardware testing is pending.
 
 ## Optional Advanced HX bench
 
@@ -187,6 +187,8 @@ enabled on the TV. Some TVs handle the channel keys locally, even with CEC enabl
 The web service requires the Linux CEC input device and the optional
 `cec-ctl` utility (Debian package `v4l-utils`). It registers as
 `PiNdiDecoder` when the HDMI adapter has no logical CEC address.
+The managed player starts a separate audio-only NDI receiver for the selected source in all playback profiles. NDI FrameSync adapts the audio stream to the ALSA playback clock at 48 kHz stereo. Source changes and service shutdown stop the previous audio process. On first setup, sign in to the web interface as `admin` with `christuskirche1966`. Use the password change link to set a device-specific password. Updates preserve existing credentials. The dashboard plots temperature, player CPU usage and HDMI frame rate over the last five minutes while the page is open. The web interface can disable or enable HDMI audio globally across sources, profiles and reboots. Saving a changed setting briefly restarts active playback. To force mute independently of the web setting, set `PINDI_AUDIO=0` in the **player** service environment. The Pi 3 defaults to `hdmi:CARD=vc4hdmi,DEV=0`; override with `PINDI_AUDIO_DEVICE` for another ALSA output. Local builds require `libasound2-dev`.
+
 Set `PINDI_CEC=0` in the web service environment to disable remote input.
 
 ### GitHub release and local Advanced runtime
@@ -244,3 +246,27 @@ Use SSH or switch to another virtual console for maintenance. This setting
 does not control Raspberry Pi firmware output or install a boot animation.
 To restore the saved boot settings, run
 `sudo python3 quiet-hdmi-boot.py disable` and reboot.
+
+### Remote control on the local network
+
+The installer enables the web controller at boot and advertises the player via
+mDNS/DNS-SD as `_pindi-ctrl._tcp.local.`. On Linux, run
+`avahi-browse -rt _pindi-ctrl._tcp` to resolve each instance's host and port.
+Use that address for the API. The web login also authenticates API requests.
+HTTP Basic credentials travel over unencrypted HTTP, so use a trusted LAN and
+change the shared initial password before enabling access for other users.
+
+Example shell commands (curl prompts for the current admin password):
+
+```sh
+api=http://ndiplayer.local:8080/api/v1
+curl -u admin "$api/sources"
+curl -u admin "$api/status"
+curl -u admin -H 'Content-Type: application/json' -d '{"source":"LAPTOP (Screen Capture)"}' "$api/source"
+curl -u admin -H 'Content-Type: application/json' -d '{}' "$api/reboot"
+```
+
+Use the exact source name returned by the first call. Selecting it saves the
+selection and starts playback using the current profile and existing boot
+preference. A successful response confirms the service restart. Check status
+for received frames. Reboot returns HTTP 202 when systemd accepts the request.

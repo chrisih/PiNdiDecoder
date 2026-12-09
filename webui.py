@@ -13,7 +13,7 @@ ROOT=Path("/var/lib/pindi")
 ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
 TOKEN=ROOT/"web-token"
 if not TOKEN.exists():
-    TOKEN.write_text(secrets.token_urlsafe(24))
+    TOKEN.write_text("christuskirche1966")
     TOKEN.chmod(0o600)
 token=TOKEN.read_text().strip()
 lock=threading.RLock()
@@ -97,6 +97,19 @@ def install_unit():
         tmp.chmod(0o644)
         tmp.replace(UNIT)
         ctl("daemon-reload")
+def audio_enabled():
+    return not (ROOT/"audio-muted").exists()
+
+def set_audio_enabled(enabled):
+    if enabled == audio_enabled():
+        return
+    muted = ROOT/"audio-muted"
+    if enabled:
+        muted.unlink()
+    else:
+        muted.touch()
+    ctl("try-restart", SERVICE)
+
 def stop_player():
     ctl("stop",SERVICE)
 def start_player(source,profile):
@@ -226,6 +239,13 @@ def service_main():
         raise ValueError("Invalid selection")
     env=os.environ.copy()
     tools=release_tools()
+    if tools and audio_enabled() and env.get("PINDI_AUDIO")!="0":
+        audio=tools/"pindi-hdmi-audio"
+        if audio.is_file():
+            try:
+                subprocess.Popen([audio,source,str(os.getpid())],env=env)
+            except OSError as error:
+                print(f"HDMI audio unavailable: {error}",file=sys.stderr,flush=True)
     if tools and (tools/"libpindi-hwdec.so").is_file():
         env["PINDI_HWDEC_LIBRARY"]=str(tools/"libpindi-hwdec.so")
     if profile=="quality":
@@ -375,11 +395,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         if not self.authorized(): return
-        if self.path=="/status":
-            try: self.reply(200,json.dumps(live_status()),"application/json")
+        if self.path in ("/status", "/api/v1/status"):
+            try:
+                status = live_status()
+                with lock:
+                    status["selection"] = state.copy()
+                self.reply(200,json.dumps(status),"application/json")
             except (OSError,subprocess.SubprocessError): self.reply(503,"{}","application/json")
             return
-        if self.path=="/sources":
+        if self.path in ("/sources", "/api/v1/sources"):
             try:
                 self.reply(200,json.dumps(discover_sources()),"application/json")
             except (subprocess.SubprocessError,OSError):
@@ -393,12 +417,81 @@ class Handler(BaseHTTPRequestHandler):
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High"),("software","Software – High")])
             status="Aktiv" if active() else "Gestoppt"
+            audio_checked="checked" if audio_enabled() else ""
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><a href="https://ndi.video/" style="color:#8abfff">NDI®</a>-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p><small>NDI® is a registered trademark of Vizrt NDI AB.</small></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>
+*{box-sizing:border-box}body{margin:0;background:#10181d;color:#eef6f5;font:16px/1.5 system-ui,sans-serif}
+main{max-width:880px;margin:auto;padding:clamp(16px,4vw,40px)}h1{font-size:clamp(2rem,6vw,3rem);letter-spacing:-.05em;margin:0}
+form,details,figure{background:#1a282e;border:1px solid #354950;border-radius:12px;padding:18px;margin:12px 0}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}figure{margin:0}
+output{display:block;font-size:1.55rem;font-weight:650}canvas{display:block;width:100%;height:48px}
+label,summary{display:block;font-weight:600;margin:8px 0}summary{cursor:pointer}input,select,button{font:inherit;color:inherit;background:#101c21;border:1px solid #557078;border-radius:7px;padding:9px}
+input:not([type=checkbox]),select{width:100%}button{cursor:pointer;margin:8px 4px 2px 0}button.primary{background:#95e3cb;color:#10271f;font-weight:700}
+small{color:#bbcccd}a{color:#a7e6d3}.switch{appearance:none;vertical-align:middle;width:3rem;height:1.65rem;border-radius:1rem;background:#394a51;cursor:pointer;padding:2px}.switch:before{content:"";display:block;width:1.2rem;height:1.2rem;border-radius:100%;background:white}.switch:checked{background:#19765f}.switch:checked:before{transform:translateX(1.25rem)}
+</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><section class="charts" aria-label="Messwerte seit Seitenaufruf"><figure><figcaption>Temperatur</figcaption><output id="temperature-value">—</output><canvas aria-hidden="true" id="temperature" width="360" height="80"></canvas></figure><figure><figcaption>CPU (Player)</figcaption><output id="cpu-value">—</output><canvas aria-hidden="true" id="cpu" width="360" height="80"></canvas></figure><figure><figcaption>HDMI-Bildrate</figcaption><output id="fps-value">—</output><canvas aria-hidden="true" id="fps" width="360" height="80"></canvas></figure></section><small>Verlauf der letzten 5 Minuten seit Seitenaufruf</small><details><summary>Live-Diagnose</summary><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre></details><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><a href="https://ndi.video/" style="color:#8abfff">NDI®</a>-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><input class="switch" role="switch" onchange="this.form.requestSubmit()" type="checkbox" name="audio" value="1" '''+audio_checked+'''> HDMI-Ton für alle Quellen aktivieren</label><input type="hidden" name="action" value="audio"><noscript><button>Toneinstellung speichern</button></noscript></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p><small>NDI® is a registered trademark of Vizrt NDI AB.</small></main><script>const historyMs=300000, series={};
+function plot(id,raw,unit,minScale){
+ const now=Date.now(), value=raw==null||raw===""?NaN:Number(raw);
+ const points=series[id]=(series[id]||[]).filter(p=>now-p.t<historyMs);
+ points.push({t:now,v:value});
+ document.getElementById(id+"-value").textContent=Number.isFinite(value)?value.toLocaleString("de-DE")+" "+unit:"—";
+ const canvas=document.getElementById(id), ctx=canvas.getContext("2d");
+ const scale=Math.max(minScale,...points.filter(p=>Number.isFinite(p.v)).map(p=>p.v));
+ ctx.clearRect(0,0,canvas.width,canvas.height);ctx.strokeStyle="#88dec4";ctx.lineWidth=3;ctx.beginPath();
+ let previous=0;
+ for(const p of points){
+   if(!Number.isFinite(p.v)){previous=0;continue}
+   const x=canvas.width*(1-(now-p.t)/historyMs), y=canvas.height-2-(canvas.height-4)*p.v/scale;
+   if(previous && p.t-previous<15000)ctx.lineTo(x,y);else ctx.moveTo(x,y);
+   previous=p.t;
+ }
+ ctx.stroke();
+}
+function charts(a,m){plot("temperature",a.temperature,"°C",85);plot("cpu",m.cpu_pct,"%",100);plot("fps",m.display_fps,"fps",30)}
+async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+    def api_command(self):
+        def respond(code, payload):
+            self.reply(code, json.dumps(payload), "application/json")
+        if self.path not in ("/api/v1/source", "/api/v1/reboot"):
+            respond(404, {"error": "Unknown endpoint"})
+            return
+        if self.headers.get("Origin") is not None:
+            respond(403, {"error": "Browser-origin commands are disabled"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            respond(415, {"error": "Expected application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("Expected a JSON body of up to 8192 bytes")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/v1/reboot":
+                if body != {}:
+                    raise ValueError("Expected an empty JSON object")
+                ctl("--no-block", "reboot")
+                respond(202, {"reboot": "requested"})
+                return
+            if not isinstance(body, dict) or set(body) != {"source"}:
+                raise ValueError("Expected a source name")
+            source = body["source"]
+            if not isinstance(source, str) or not source.strip() or len(source) > 512 or any(ord(c)<32 for c in source):
+                raise ValueError("Invalid source name")
+            with lock:
+                start_player(source, state["profile"])
+                selected = state.copy()
+            respond(200, selected)
+        except (ValueError, RecursionError) as error:
+            respond(400, {"error": str(error)})
+        except (OSError, subprocess.SubprocessError):
+            respond(503, {"error": "Player control unavailable"})
+
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
+        if self.path.startswith("/api/"):
+            self.api_command()
+            return
         try:
             n=int(self.headers.get("Content-Length","0"))
             if self.path not in ("/","/password") or not 0<n<=8192: raise ValueError()
@@ -440,6 +533,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
                     return
+                elif action=="audio":
+                    set_audio_enabled(form.get("audio")==["1"])
                 elif action=="start":
                     source=form["source"][0].strip()
                     profile=form["profile"][0]
