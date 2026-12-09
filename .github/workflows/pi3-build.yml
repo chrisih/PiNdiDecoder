@@ -68,6 +68,8 @@ jobs:
             python3 experiments/advanced-hx/package_ui.py build dist/webui.py
             cp README.md install.sh quiet-hdmi-boot.py dist/
             cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp
+            mkdir -p dist/advanced-speedhq
+            cp experiments/speedhq/pipeline.cpp src/display.hpp src/uyvy_output.hpp src/latency_stats.hpp dist/advanced-speedhq/
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4

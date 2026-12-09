@@ -10,24 +10,28 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 
 using Clock = std::chrono::steady_clock;
+// H.264 access unit delimiter. Appending it ends the current picture for FFmpeg's
+// raw H.264 parser immediately instead of when the next packet arrives.
+static constexpr unsigned char accessUnitDelimiter[]={0,0,0,1,9,0xf0};
+
 class PacketWriter {
     struct Packet {
         std::unique_ptr<unsigned char[]> bytes;
         size_t size=0;
+        Clock::time_point queued;
     };
-    static constexpr size_t maxPackets=64;
-    static constexpr size_t maxBytes=8*1024*1024;
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<Packet> pending;
     size_t pendingBytes=0, peak=0;
     bool closed=false;
     std::atomic<bool> writeFailed{false};
-    unsigned written=0;
+    std::atomic<unsigned> written{0};
     int64_t maxWriteUs=0;
     unsigned slowWrites=0;
     std::thread worker;
@@ -56,29 +60,48 @@ class PacketWriter {
     }
 
 public:
+    static constexpr size_t maxPackets=64;
+    static constexpr size_t maxBytes=8*1024*1024;
+    enum class Result { queued, full, failed };
     PacketWriter():worker([this]{run();}) {}
     ~PacketWriter() { finish(); }
     bool failed() const { return writeFailed.load(); }
+    unsigned writtenCount() const { return written.load(); }
     size_t depth() {
         std::lock_guard lock(mutex);
         return pending.size();
     }
-    bool submit(const unsigned char* payload,size_t size,const unsigned char* extra,size_t extraSize) {
-        if(size>maxBytes || extraSize>maxBytes-size) return false;
-        const size_t total=size+extraSize;
+    Clock::duration oldestAge(Clock::time_point now) {
+        std::lock_guard lock(mutex);
+        return pending.empty()?Clock::duration::zero():now-pending.front().queued;
+    }
+    // Drops packets that have not reached the decoder pipe yet.
+    size_t flush() {
+        std::lock_guard lock(mutex);
+        const size_t dropped=pending.size();
+        pending.clear();
+        pendingBytes=0;
+        return dropped;
+    }
+    Result submit(const unsigned char* payload,size_t size,const unsigned char* extra,size_t extraSize,bool delimiter) {
+        const size_t suffix=delimiter?sizeof(accessUnitDelimiter):0;
+        if(size>maxBytes-suffix || extraSize>maxBytes-suffix-size) return Result::full;
+        const size_t total=size+extraSize+suffix;
         {
             std::lock_guard lock(mutex);
-            if(failed() || pending.size()>=maxPackets || total>maxBytes-pendingBytes) return false;
-            // Both copies below initialize every byte before the writer can see it.
-            Packet data{std::unique_ptr<unsigned char[]>(new unsigned char[total]),total};
+            if(failed()) return Result::failed;
+            if(pending.size()>=maxPackets || total>maxBytes-pendingBytes) return Result::full;
+            // The copies below initialize every byte before the writer can see it.
+            Packet data{std::unique_ptr<unsigned char[]>(new unsigned char[total]),total,Clock::now()};
             if(extraSize) std::memcpy(data.bytes.get(),extra,extraSize);
             std::memcpy(data.bytes.get()+extraSize,payload,size);
+            if(suffix) std::memcpy(data.bytes.get()+extraSize+size,accessUnitDelimiter,suffix);
             pending.push_back(std::move(data));
             pendingBytes+=total;
             if(pending.size()>peak) peak=pending.size();
         }
         ready.notify_one();
-        return true;
+        return Result::queued;
     }
     void finish() {
         if(!worker.joinable()) return;
@@ -89,7 +112,7 @@ public:
         ready.notify_one();
         worker.join();
         std::fprintf(stderr,"writer_written=%u writer_peak_packets=%zu writer_max_us=%lld writer_over_33ms=%u\n",
-            written,peak,(long long)maxWriteUs,slowWrites);
+            written.load(),peak,(long long)maxWriteUs,slowWrites);
     }
 };
 
@@ -97,30 +120,75 @@ static bool annexb(const unsigned char* data, size_t size) {
     return size>=4 && data[0]==0 && data[1]==0 &&
         (data[2]==1 || (data[2]==0 && data[3]==1));
 }
+// Length of a leading access unit delimiter NAL, so the appended delimiter is not duplicated.
+static size_t leadingDelimiter(const unsigned char* data,size_t size) {
+    const size_t header=data[2]==1?3:4;
+    if(size<=header || (data[header]&0x1f)!=9) return 0;
+    for(size_t i=header+1;i+3<=size;++i) {
+        if(data[i]==0 && data[i+1]==0 && data[i+2]==1)
+            return data[i-1]==0?i-1:i;
+    }
+    return 0;
+}
+static std::string fourccText(unsigned value) {
+    std::string text;
+    for(int i=0;i<4;++i) {
+        const char c=static_cast<char>((value>>(8*i))&0xff);
+        text+=c>=0x21 && c<=0x7e ? c : '?';
+    }
+    return text;
+}
+static long envLong(const char* name,long fallback,long low,long high) {
+    const char* value=std::getenv(name);
+    if(!value) return fallback;
+    const long parsed=std::strtol(value,nullptr,10);
+    return parsed>=low && parsed<=high ? parsed : fallback;
+}
+static bool isSpeedhq(unsigned fourcc) {
+    const auto upper=[](unsigned c){return c>='a' && c<='z'?c-32:c;};
+    return upper(fourcc&0xff)=='S' && upper((fourcc>>8)&0xff)=='H' && upper((fourcc>>16)&0xff)=='Q';
+}
 static int capture(NDIlib_recv_instance_t receiver, int seconds) {
     const bool service=std::getenv("PINDI_HX_SERVICE")!=nullptr;
+    // Older queued packets are discarded and playback restarts at the next keyframe.
+    const auto budget=std::chrono::milliseconds(envLong("PINDI_HX_MAX_QUEUE_MS",100,20,2000));
+    const char* audSetting=std::getenv("PINDI_HX_AUD");
+    const bool delimiter=!audSetting || std::strcmp(audSetting,"0")!=0;
     auto deadline=seconds?Clock::now()+std::chrono::seconds(seconds):Clock::time_point::max();
     auto nextStats=Clock::now()+std::chrono::seconds(1);
     auto nextKeyframeRequest=Clock::now()+std::chrono::seconds(6);
-    unsigned count=0, keys=0, skipped=0, invalid=0;
+    unsigned count=0, keys=0, skipped=0, invalid=0, received=0, flushes=0, resyncDropped=0;
     PacketWriter output;
-    bool started=false;
+    bool started=false, resync=false, formatReported=false;
     const auto captureStart=Clock::now();
     auto lastVideo=captureStart;
     bool outageReported=false;
     int status=0;
+    const auto startResync=[&](Clock::time_point now,const char* reason,size_t extra) {
+        const size_t dropped=output.flush()+extra;
+        resyncDropped+=dropped;
+        ++flushes;
+        resync=true;
+        std::fprintf(stderr,"receiver_event reason=%s budget_ms=%lld dropped=%zu\n",reason,(long long)budget.count(),dropped);
+        NDIlib_recv_request_keyframe(receiver);
+        nextKeyframeRequest=now+std::chrono::seconds(1);
+    };
+    std::fprintf(stderr,"receiver_config max_queue_ms=%lld access_unit_delimiter=%d\n",(long long)budget.count(),int(delimiter));
     while(Clock::now()<deadline && !output.failed()) {
         if(service && Clock::now()>=nextStats) {
             NDIlib_recv_performance_t dropped{};
             NDIlib_recv_get_performance(receiver,nullptr,&dropped);
-            std::fprintf(stderr,"receiver_stats packets=%u sdk_video_drops=%lld queue_video=%zu connections=%d\n",
-                         count,(long long)dropped.video_frames,output.depth(),NDIlib_recv_get_no_connections(receiver));
+            const auto age=std::chrono::duration_cast<std::chrono::milliseconds>(output.oldestAge(Clock::now())).count();
+            std::fprintf(stderr,"receiver_stats packets=%u received=%u written=%u queue_age_ms=%lld flushes=%u resync_dropped=%u "
+                         "sdk_video_drops=%lld queue_video=%zu connections=%d\n",
+                         count,received,output.writtenCount(),(long long)age,flushes,resyncDropped,
+                         (long long)dropped.video_frames,output.depth(),NDIlib_recv_get_no_connections(receiver));
             nextStats=Clock::now()+std::chrono::milliseconds(200);
         }
         if(Clock::now()>=nextKeyframeRequest && NDIlib_recv_get_no_connections(receiver)>0) {
-            std::fprintf(stderr,"requested_keyframe_no_video\n");
+            std::fprintf(stderr,"requested_keyframe reason=%s\n",resync?"backlog_resync":"no_video");
             NDIlib_recv_request_keyframe(receiver);
-            nextKeyframeRequest=Clock::now()+std::chrono::seconds(5);
+            nextKeyframeRequest=Clock::now()+std::chrono::seconds(resync?1:5);
         }
         NDIlib_video_frame_v2_t video{};
         auto result=NDIlib_recv_capture_v3(receiver,&video,nullptr,nullptr,100);
@@ -139,6 +207,20 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
         if(result!=NDIlib_frame_type_video) continue;
         lastVideo=now;
         outageReported=false;
+        const unsigned fourcc=unsigned(video.FourCC);
+        const bool progressive=video.frame_format_type==NDIlib_frame_format_type_progressive;
+        const bool passthrough=!isSpeedhq(fourcc) && progressive;
+        if(!formatReported || !passthrough) {
+            formatReported=true;
+            std::fprintf(stderr,"source_format fourcc=%s width=%d height=%d rate=%d/%d progressive=%d\n",
+                fourccText(fourcc).c_str(),video.xres,video.yres,video.frame_rate_N,video.frame_rate_D,int(progressive));
+        }
+        if(!passthrough) {
+            // Full NDI and interlaced sources are handed back to the supervisor for another player.
+            NDIlib_recv_free_video_v2(receiver,&video);
+            status=3;
+            break;
+        }
         NDIlib_compressed_packet_t packet{};
         size_t bytes=video.data_size_in_bytes>0?video.data_size_in_bytes:0;
         if(video.p_data && bytes>=sizeof(packet)) std::memcpy(&packet,video.p_data,sizeof(packet));
@@ -154,18 +236,32 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
             valid=annexb(payload,packet.data_size) &&
                 (!packet.extra_data_size || annexb(extra,packet.extra_data_size));
             bool key=(packet.flags&NDIlib_compressed_packet_flags_keyframe)!=0;
+            if(valid) ++received;
             if(valid && (started||key)) {
-                if(!started) std::fprintf(stderr,"first stream=%dx%d nominal=%d/%d\n",video.xres,video.yres,video.frame_rate_N,video.frame_rate_D);
-                auto nanos=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-                if(!service) std::fprintf(stderr,"packet,%lld,%lld,%u,%d\n",(long long)nanos,(long long)packet.pts,packet.data_size,key);
-                if(output.submit(payload,packet.data_size,extra,packet.extra_data_size)) {
-                    started=true;
-                    nextKeyframeRequest=Clock::now()+std::chrono::seconds(5);
-                    ++count;
-                    keys+=key;
+                if(started && output.oldestAge(now)>budget) startResync(now,"backlog_flush",0);
+                if(resync && !key) {
+                    ++resyncDropped;
                 } else {
-                    std::fprintf(stderr,"H.264 output queue full or downstream closed\n");
-                    status=1;
+                    if(!started) std::fprintf(stderr,"first stream=%dx%d nominal=%d/%d\n",video.xres,video.yres,video.frame_rate_N,video.frame_rate_D);
+                    auto nanos=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+                    if(!service) std::fprintf(stderr,"packet,%lld,%lld,%u,%d\n",(long long)nanos,(long long)packet.pts,packet.data_size,key);
+                    const size_t skip=delimiter?leadingDelimiter(payload,packet.data_size):0;
+                    switch(output.submit(payload+skip,packet.data_size-skip,extra,packet.extra_data_size,delimiter)) {
+                    case PacketWriter::Result::queued:
+                        started=true;
+                        resync=false;
+                        nextKeyframeRequest=Clock::now()+std::chrono::seconds(5);
+                        ++count;
+                        keys+=key;
+                        break;
+                    case PacketWriter::Result::full:
+                        startResync(now,"queue_full",1);
+                        break;
+                    case PacketWriter::Result::failed:
+                        std::fprintf(stderr,"H.264 downstream closed\n");
+                        status=1;
+                        break;
+                    }
                 }
             } else if(valid) ++skipped;
         }
@@ -178,9 +274,10 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds) {
     NDIlib_recv_get_performance(receiver,&total,&dropped);
     NDIlib_recv_connect(receiver,nullptr);
     output.finish();
-    std::fprintf(stderr,"packets=%u keys=%u skipped=%u invalid=%u sdk_total=%lld sdk_drops=%lld\n",
-       count,keys,skipped,invalid,(long long)total.video_frames,(long long)dropped.video_frames);
-    return status || output.failed() || invalid || !count || std::fflush(stdout)!=0;
+    std::fprintf(stderr,"packets=%u keys=%u skipped=%u invalid=%u flushes=%u resync_dropped=%u sdk_total=%lld sdk_drops=%lld\n",
+       count,keys,skipped,invalid,flushes,resyncDropped,(long long)total.video_frames,(long long)dropped.video_frames);
+    if(status) return status;
+    return output.failed() || invalid || !count || std::fflush(stdout)!=0;
 }
 int main(int argc,char** argv) {
     if(argc!=3) { std::fprintf(stderr,"usage: hx-high SOURCE SECONDS\n"); return 2; }

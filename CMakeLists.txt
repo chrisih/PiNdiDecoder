@@ -70,10 +70,10 @@ endif()
 
 if(PINDI_BUILD_SPEEDHQ_EXPERIMENT)
   pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
-  add_executable(pindi-speedhq-experiment experiments/speedhq/pipeline.cpp)
-  target_include_directories(pindi-speedhq-experiment PRIVATE src)
-  target_include_directories(pindi-speedhq-experiment SYSTEM PRIVATE "${NDI_ADVANCED_INCLUDE}")
-  target_link_libraries(pindi-speedhq-experiment PRIVATE "${NDI_ADVANCED_LIBRARY}"
+  add_executable(pindi-advanced-speedhq experiments/speedhq/pipeline.cpp)
+  target_include_directories(pindi-advanced-speedhq PRIVATE src)
+  target_include_directories(pindi-advanced-speedhq SYSTEM PRIVATE "${NDI_ADVANCED_INCLUDE}")
+  target_link_libraries(pindi-advanced-speedhq PRIVATE "${NDI_ADVANCED_LIBRARY}"
     PkgConfig::DRM PkgConfig::FFMPEG Threads::Threads)
-  target_compile_options(pindi-speedhq-experiment PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(pindi-advanced-speedhq PRIVATE -Wall -Wextra -Wpedantic)
 endif()

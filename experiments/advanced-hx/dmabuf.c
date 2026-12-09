@@ -191,10 +191,14 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
         fail("find active HDMI NV12 plane");
     }
     drmModeCrtcPtr crtc=drmModeGetCrtc(drm,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height) {
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+       (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
         errno=ENODEV;
-        fail("active HDMI is not 1080p");
+        fail("active HDMI is not progressive 1080p");
     }
+    fprintf(stderr,"DMABUF HDMI mode %ux%u %.3f Hz\n",crtc->width,crtc->height,
+            crtc->mode.htotal && crtc->mode.vtotal ?
+            1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
     drmModeFreeCrtc(crtc);
     drmModeRes *resources=drmModeGetResources(drm);
     if(!resources) fail("get KMS resources");

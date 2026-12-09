@@ -50,7 +50,7 @@ bash experiments/advanced-hx/run.sh build 'NDI source name' 30 97 98 30000/1001
 
 The program expects an Annex B H.264 source and an active 1920 ? 1080 HDMI mode. Supply the actual source frame rate. The diagnostic runner uses a fixed frame cadence and a raw video pipe. It measures packet acquisition and DRM updates, and requires timestamp-aware playback and reconnect handling before service integration.
 
-The receiver requests a keyframe after an initial video silence of six seconds when a connection exists. It buffers up to 64 compressed packets and 8 MiB between acquisition and the decoder pipe. If the limit is reached, capture stops with an explicit error and the writer drains the packets already queued.
+The receiver requests a keyframe after an initial video silence of six seconds when a connection exists. It holds at most 64 compressed packets and 8 MiB between acquisition and the decoder pipe, but only for a short time: if the oldest queued packet is older than `PINDI_HX_MAX_QUEUE_MS` (default 100 ms, range 20–2000) or the queue is full, the receiver discards the queued packets, requests a keyframe and resumes at the next keyframe instead of letting latency grow. The receiver appends an H.264 access unit delimiter after each packet so FFmpeg's raw H.264 parser releases the picture immediately instead of waiting for the next packet. Set `PINDI_HX_AUD=0` to compare without it. The receiver reports the source FourCC and scan type once and exits with status 3 for Full NDI (SpeedHQ) or interlaced sources.
 
 For a local service deployment, install the two Advanced executables and
 `experiments/advanced-hx/service.py` in `/opt/pindi-advanced`, together with the
@@ -79,6 +79,43 @@ On KMS devices that expose an out-fence, the DMA-BUF module waits for the curren
 scanout confirmation and uses source delivery for pacing. On devices without
 the required atomic properties it keeps the legacy vblank path. Set
 `PINDI_DMABUF_ATOMIC=0` to select the legacy timing explicitly.
+
+Both HX outputs require an active progressive 1920 × 1080 mode and log its
+refresh rate. For HX tests, select the HDMI mode with the kernel parameter
+`video=HDMI-A-1:1920x1080@60` (or `@30`) and compare both.
+
+### Full NDI in the Quality profile
+
+The Quality service selects the player by source format:
+
+| Source | Player |
+|---|---|
+| H.264 (HX), progressive 1080p | Advanced HX pipeline (DMA-BUF or NV12 copy) |
+| SpeedHQ (Full NDI) | `pindi-advanced-speedhq` if `--check` succeeds, otherwise the standard player |
+| Other formats or interlaced | standard player (`--hwdec --play`) |
+
+The direct SpeedHQ player needs a SpeedHQ decoder with slice threads, which
+FFmpeg provides from version 7.1 (Trixie). With FFmpeg 5.1 (Bookworm) the
+check fails and Full NDI uses the standard player. `install.sh --advanced-sdk`
+builds the player when libdrm and libavcodec development files are available.
+See [experiments/speedhq/README.md](experiments/speedhq/README.md) for its
+settings. `PINDI_SPEEDHQ_THREADS` (`slice` by default, or `frame`) selects the
+threading mode used by the service.
+
+### Latency metrics
+
+All players print `age_p50_ms`, `age_p95_ms` and `age_max_ms` (or a subset) in
+their `fps=` lines, and the web UI shows the local latency. *Local* means from
+the SDK hand-over to the completed HDMI update; network and sender latency are
+not included. The standard player and the SpeedHQ player measure each frame.
+The HX pipeline cannot follow a frame through FFmpeg and reports an estimate
+(`age_kind=estimate`): queue age plus frames between pipe and display.
+`max_frame_interval_ms` and `max_present_ms` are maxima of the last interval.
+For end-to-end values, film a running clock on the sender screen and the HDMI
+output with one camera and compare the two times over several frames.
+
+`PINDI_HDMI_REFRESH` (20–120) makes the standard and SpeedHQ players prefer an
+HDMI mode with that refresh rate, for example `30` or `60`.
 
 ### Standard playback profiles
 

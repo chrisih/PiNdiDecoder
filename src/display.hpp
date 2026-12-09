@@ -41,6 +41,15 @@ class Display {
     static double refresh(const drmModeModeInfo& m) {
         return m.htotal && m.vtotal ? 1000.0*m.clock/m.htotal/m.vtotal : m.vrefresh;
     }
+    // Optional PINDI_HDMI_REFRESH (for example 30 or 60) selects the HDMI refresh for latency tests.
+    static double preferredRefresh() {
+        static const double value=[] {
+            const char* setting=std::getenv("PINDI_HDMI_REFRESH");
+            const double hz=setting?std::strtod(setting,nullptr):0;
+            return std::isfinite(hz) && hz>=20 && hz<=120 ? hz : 0.0;
+        }();
+        return value;
+    }
     static auto modeScore(const drmModeModeInfo& m,double fps) {
         const double hz=refresh(m);
         const bool progressive=!(m.flags&(DRM_MODE_FLAG_INTERLACE|DRM_MODE_FLAG_DBLSCAN));
@@ -48,7 +57,9 @@ class Display {
             m.hdisplay==1280 && m.vdisplay==720 ? 1 :
             m.hdisplay<=1920 && m.vdisplay<=1080 ? 2 : 3;
         const double multiple=std::max(1.0,std::round(hz/fps));
-        return std::make_tuple(!progressive,size,hz+0.12<fps,std::abs(hz-multiple*fps),
+        const double preferred=preferredRefresh();
+        const bool missesPreference=preferred>0 && std::abs(hz-preferred)>0.5;
+        return std::make_tuple(!progressive,size,hz+0.12<fps,missesPreference,std::abs(hz-multiple*fps),
                                -int(m.hdisplay)*int(m.vdisplay),-hz);
     }
     const bool cachedConnectorStatus = [] {

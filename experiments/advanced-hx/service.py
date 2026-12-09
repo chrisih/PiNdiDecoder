@@ -39,6 +39,19 @@ class SuspectedLicenseExpiry(LowBandwidthFallback):
     pass
 
 
+class FullNdiSource(Exception):
+    """The source sends SpeedHQ (Full NDI), which the H.264 pipeline cannot pass through."""
+
+
+def fourcc_text(value):
+    return bytes((value >> shift) & 0xFF for shift in (0, 8, 16, 24)).decode("latin-1")
+
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+
+
 def stop_children(children):
     for child in reversed(children):
         if child.poll() is None:
@@ -86,10 +99,15 @@ def play(source, direct=False, *, stop=None, handoff=None):
         signal.signal(signal.SIGINT, lambda *_: stop.set())
     ready = queue.Queue(maxsize=1)
     unsupported = threading.Event()
+    full_ndi = threading.Event()
     license_suspected = threading.Event()
     children = []
-    receiver_sample = (0, 0, 0.0)
-    metrics = {"packets": 0, "sdk_video_drops": 0, "frames": 0, "queue_video": 0, "max_update_ns": 0}
+    receiver_sample = (0, 0, 0, 0.0)
+    metrics = {"packets": 0, "sdk_video_drops": 0, "frames": 0, "queue_video": 0,
+               "max_frame_interval_ns": 0, "max_present_ns": 0, "flushes": 0, "resync_dropped": 0}
+    age_lock = threading.Lock()
+    age_samples = []
+    frame_period_ms = 1000 / 30
 
     def receiver_status(line):
         nonlocal receiver_sample
@@ -104,17 +122,35 @@ def play(source, direct=False, *, stop=None, handoff=None):
         elif line.startswith("receiver_stats "):
             stats = {k: int(v) for k, v in (item.split("=", 1) for item in line.split()[1:])}
             metrics.update(stats)
-            receiver_sample = stats["packets"], stats.get("connections", 0), time.monotonic()
+            # Older receivers only report submitted packets.
+            receiver_sample = (stats.get("received", stats["packets"]), stats["packets"],
+                               stats.get("connections", 0), time.monotonic())
+            if "written" in stats and metrics["frames"]:
+                in_flight = max(0, stats["written"] - metrics["frames"])
+                metrics["in_flight"] = in_flight
+                with age_lock:
+                    age_samples.append(stats.get("queue_age_ms", 0) + in_flight * frame_period_ms)
         else:
-            if line.startswith("unexpected frame "):
-                unsupported.set()
+            if line.startswith("source_format "):
+                fields = dict(item.split("=", 1) for item in line.split()[1:] if "=" in item)
+                if fields.get("fourcc", "").upper().startswith("SHQ"):
+                    full_ndi.set()
+                elif fields.get("progressive") == "0":
+                    unsupported.set()
+            elif line.startswith("unexpected frame "):
+                match = re.search(r"\bfourcc=([0-9a-fA-F]{8})\b", line)
+                if match and fourcc_text(int(match[1], 16)).upper().startswith("SHQ"):
+                    full_ndi.set()
+                else:
+                    unsupported.set()
             print("[advanced receiver]", line, flush=True)
 
     def frame_status(line):
-        frame, interval, _ = line.split(",")
+        frame, interval, present = line.split(",")
         if frame.isdecimal():
             metrics["frames"] = int(frame)
-            metrics["max_update_ns"] = max(metrics["max_update_ns"], int(interval))
+            metrics["max_frame_interval_ns"] = max(metrics["max_frame_interval_ns"], int(interval))
+            metrics["max_present_ns"] = max(metrics["max_present_ns"], int(present))
 
     def direct_status(line):
         if line.startswith("DMABUF,"):
@@ -151,12 +187,15 @@ def play(source, direct=False, *, stop=None, handoff=None):
             if stop.is_set():
                 return 0
             if receiver.poll() is not None:
-                receiver_thread.join(timeout=0.25)
+                receiver_thread.join(timeout=1)
+            if full_ndi.is_set():
+                raise FullNdiSource("source sends Full NDI (SpeedHQ)")
             if unsupported.is_set():
                 raise UnsupportedOutput("unsupported H.264 passthrough input")
             raise RuntimeError("no compatible 1080p H.264 video available")
         if not (int(numerator) and int(denominator)):
             raise RuntimeError("invalid source frame rate")
+        frame_period_ms = 1000 * int(denominator) / int(numerator)
         if handoff is not None:
             print("[advanced] replacement receiver ready; releasing old DMA-BUF output", flush=True)
             handoff()
@@ -195,12 +234,14 @@ def play(source, direct=False, *, stop=None, handoff=None):
         output = "dmabuf" if direct else "nv12_copy"
         print(f"[advanced] HX High 1920x1080 {rate}, output={output}", flush=True)
 
-        last_time = last_frame_time = last_packet_time = time.monotonic()
-        last_packets = last_frames = observed_packets = observed_frames = 0
+        last_time = last_frame_time = last_received_time = last_packet_time = time.monotonic()
+        last_received = last_frames = observed_received = observed_packets = observed_frames = 0
         while not stop.wait(0.1 if direct else 1):
             now = time.monotonic()
-            packets, connections, sample_time = receiver_sample
+            received, packets, connections, sample_time = receiver_sample
             frames = metrics["frames"]
+            if received != observed_received:
+                observed_received, last_received_time = received, sample_time
             if packets != observed_packets:
                 observed_packets, last_packet_time = packets, sample_time
             if frames != observed_frames:
@@ -208,7 +249,8 @@ def play(source, direct=False, *, stop=None, handoff=None):
                     print("[advanced] DMA-BUF recovery displaying video", flush=True)
                 observed_frames, last_frame_time = frames, now
 
-            silence = packets and connections > 0 and now - sample_time < 0.7 and now - last_packet_time >= 1
+            # Silence uses every received frame; keyframe resync may pause submitted packets.
+            silence = received and connections > 0 and now - sample_time < 0.7 and now - last_received_time >= 1
             output_stall = frames and now - last_frame_time >= 1 and now - last_packet_time < 0.7
             suspected = license_suspected.is_set() or (
                 direct and silence and 1790 <= now - receiver_started <= 1835
@@ -237,6 +279,8 @@ def play(source, direct=False, *, stop=None, handoff=None):
                         reader.join(timeout=0.25)
                 if license_suspected.is_set():
                     raise SuspectedLicenseExpiry("evaluation expiry suspected; SDK license error not confirmed")
+                if full_ndi.is_set():
+                    raise FullNdiSource("source switched to Full NDI (SpeedHQ)")
                 if unsupported.is_set():
                     raise UnsupportedOutput("unsupported source format or HDMI mode")
                 raise RuntimeError("Advanced HX pipeline exited")
@@ -246,14 +290,55 @@ def play(source, direct=False, *, stop=None, handoff=None):
             elapsed = now - last_time
             if elapsed < 1:
                 continue
-            print(f"fps={(packets-last_packets)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
+            with age_lock:
+                ages, age_samples[:] = list(age_samples), []
+            age = (f"age_p50_ms={percentile(ages, 0.5):.1f} age_p95_ms={percentile(ages, 0.95):.1f} "
+                   f"age_kind=estimate in_flight={metrics.get('in_flight', 0)} ") if ages else ""
+            print(f"fps={(received-last_received)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
                   f"sdk_video_drops={metrics['sdk_video_drops']} queue_video={metrics['queue_video']} "
-                  f"received_frames={packets} displayed_frames={frames} "
-                  f"max_update_ms={metrics['max_update_ns']/1000000:.2f} profile=advanced_hx output={output}", flush=True)
-            last_time, last_packets, last_frames = now, packets, frames
+                  f"received_frames={received} submitted_frames={packets} displayed_frames={frames} "
+                  f"flushes={metrics['flushes']} resync_dropped={metrics['resync_dropped']} {age}"
+                  f"max_frame_interval_ms={metrics['max_frame_interval_ns']/1000000:.2f} "
+                  f"max_present_ms={metrics['max_present_ns']/1000000:.2f} profile=advanced_hx output={output}", flush=True)
+            metrics["max_frame_interval_ns"] = metrics["max_present_ns"] = 0
+            last_time, last_received, last_frames = now, received, frames
         return 0
     finally:
         stop_children(children)
+
+
+def play_full_ndi(source):
+    """Run the direct SpeedHQ player; fall back to the standard player if it cannot be used."""
+    player = BUNDLE / "pindi-advanced-speedhq"
+    env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE))
+    threads = env.get("PINDI_SPEEDHQ_THREADS", "slice")
+    if threads not in ("slice", "frame"):
+        threads = "slice"
+    if os.access(player, os.X_OK):
+        try:
+            check = subprocess.run([player, "--check"], env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=5)
+            print("[advanced speedhq]", check.stdout.decode(errors="replace").strip(), flush=True)
+            if check.returncode == 0:
+                print(f"[advanced] Full NDI source; using direct SpeedHQ player threads={threads}", flush=True)
+                child = subprocess.Popen([player, threads, source], env=env, stdout=subprocess.PIPE)
+                signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+                signal.signal(signal.SIGINT, lambda *_: child.terminate())
+                # The web UI reads metrics from the service's main PID, so forward them.
+                with child.stdout:
+                    for line in child.stdout:
+                        print(line.decode(errors="replace").rstrip(), flush=True)
+                status = child.wait()
+                if status != 3:
+                    sys.exit(status)
+                print("[advanced] SpeedHQ player rejected the source format", flush=True)
+            else:
+                print("[advanced] SpeedHQ decoder lacks slice threads (FFmpeg 7.1 needed)", flush=True)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"[advanced] SpeedHQ player unavailable: {error}", flush=True)
+    print("[advanced] using standard player for Full NDI", file=sys.stderr, flush=True)
+    standard = "/usr/local/bin/pindi"
+    os.execve(standard, [standard, "--diag", "--play", source], dict(os.environ, PINDI_BANDWIDTH="high"))
 
 
 if __name__ == "__main__":
@@ -267,6 +352,9 @@ if __name__ == "__main__":
             except (OSError, RuntimeError) as error:
                 print(f"[advanced] DMA-BUF failed: {error}; using NV12 copy", flush=True)
         sys.exit(play(source))
+    except FullNdiSource as error:
+        print(f"[advanced] {error}", flush=True)
+        play_full_ndi(sys.argv[1])
     except LowBandwidthFallback as error:
         if isinstance(error, SuspectedLicenseExpiry):
             print(f"[advanced] {error}", flush=True)

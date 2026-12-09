@@ -48,7 +48,7 @@ if ((!check)); then
     packages+=(libavcodec61 libavutil59)
     if [[ -n $advanced_sdk ]]; then packages+=(ffmpeg); fi
   fi
-  if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils); fi
+  if [[ -n $advanced_sdk ]]; then packages+=(g++ binutils pkg-config libdrm-dev libavcodec-dev libavutil-dev); fi
   sudo apt-get install -y "${packages[@]}"
 fi
 tmp=$(mktemp -d)
@@ -135,6 +135,24 @@ if [[ -n $advanced_sdk ]]; then
   deps=$(ldd "$stage/pindi-advanced-hx-receive")
   grep -Fq "$stage/libndi_advanced.so.6" <<< "$deps"
   if grep -q 'not found' <<< "$deps"; then echo "$deps"; exit 1; fi
+  # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
+  speedhq_dir="$tmp/player/advanced-speedhq"
+  if [[ ! -f $speedhq_dir/pipeline.cpp ]]; then speedhq_dir=""; fi
+  if [[ -n $speedhq_dir ]]; then
+    speedhq_source="$speedhq_dir/pipeline.cpp"; speedhq_include="$speedhq_dir"
+  else
+    speedhq_source="$script_dir/experiments/speedhq/pipeline.cpp"; speedhq_include="$script_dir/src"
+  fi
+  if [[ -f $speedhq_source ]] && speedhq_flags=$(pkg-config --cflags --libs libdrm libavcodec libavutil) &&
+     g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread -I "$speedhq_include" -isystem "$(dirname "$header")" \
+       "$speedhq_source" "$stage/libndi_advanced.so.6" $speedhq_flags -Wl,-rpath,'$ORIGIN' \
+       -o "$stage/pindi-advanced-speedhq"; then
+    LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-speedhq" --check ||
+      echo "SpeedHQ decoder has no slice threads (FFmpeg 7.1 needed); Full NDI will use the standard player."
+  else
+    echo "Warning: direct Full NDI (SpeedHQ) player was not built; Full NDI will use the standard player." >&2
+    rm -f "$stage/pindi-advanced-speedhq"
+  fi
 fi
 if [[ -n $std_lib ]]; then
   deps=$(LD_LIBRARY_PATH="$tmp/standard-runtime" ldd "$tmp/player/pindi")
@@ -168,6 +186,11 @@ if [[ -n $stage ]]; then
   sudo install -d -m755 /opt/pindi-advanced
   install_atomic 644 "$stage/libndi_advanced.so.6" /opt/pindi-advanced/libndi_advanced.so.6
   install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
+  if [[ -f $stage/pindi-advanced-speedhq ]]; then
+    install_atomic 755 "$stage/pindi-advanced-speedhq" /opt/pindi-advanced/pindi-advanced-speedhq
+  else
+    sudo rm -f /opt/pindi-advanced/pindi-advanced-speedhq
+  fi
 fi
 sudo systemctl enable --now avahi-daemon
 if [[ -f $tmp/player/libpindi-hwdec.so ]]; then

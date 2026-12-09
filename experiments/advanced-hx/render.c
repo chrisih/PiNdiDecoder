@@ -136,12 +136,14 @@ int main(int argc,char **argv) {
     }
     if(getenv("PINDI_HX_SERVICE")) setvbuf(stdout,NULL,_IOLBF,0);
     drmModeCrtcPtr crtc=drmModeGetCrtc(fd,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height) {
-        fputs("An active 1920x1080 CRTC is required\n",stderr);
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+       (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
+        fputs("An active 1920x1080 progressive CRTC is required\n",stderr);
         if(crtc) drmModeFreeCrtc(crtc);
         goto cleanup;
     }
-    fprintf(stderr,"KMS mode clock=%u kHz, totals=%ux%u\n",crtc->mode.clock,crtc->mode.htotal,crtc->mode.vtotal);
+    fprintf(stderr,"KMS mode clock=%u kHz, totals=%ux%u, refresh=%.3f Hz\n",crtc->mode.clock,crtc->mode.htotal,crtc->mode.vtotal,
+            crtc->mode.htotal && crtc->mode.vtotal ? 1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
     drmModeFreeCrtc(crtc);
     for(unsigned i=0;i<buffers;++i) {
         if(allocate(fd,&fb[i],format)<0) { perror("allocate KMS framebuffer"); goto cleanup; }
