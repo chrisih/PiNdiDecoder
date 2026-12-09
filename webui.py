@@ -97,6 +97,19 @@ def install_unit():
         tmp.chmod(0o644)
         tmp.replace(UNIT)
         ctl("daemon-reload")
+def audio_enabled():
+    return not (ROOT/"audio-muted").exists()
+
+def set_audio_enabled(enabled):
+    if enabled == audio_enabled():
+        return
+    muted = ROOT/"audio-muted"
+    if enabled:
+        muted.unlink()
+    else:
+        muted.touch()
+    ctl("try-restart", SERVICE)
+
 def stop_player():
     ctl("stop",SERVICE)
 def start_player(source,profile):
@@ -226,7 +239,7 @@ def service_main():
         raise ValueError("Invalid selection")
     env=os.environ.copy()
     tools=release_tools()
-    if tools and env.get("PINDI_AUDIO")!="0":
+    if tools and audio_enabled() and env.get("PINDI_AUDIO")!="0":
         audio=tools/"pindi-hdmi-audio"
         if audio.is_file():
             try:
@@ -400,9 +413,10 @@ class Handler(BaseHTTPRequestHandler):
             source=html.escape(state["source"],quote=True)
             options="".join('<option value="'+k+'" '+("selected" if k==state["profile"] else "")+'>'+v+'</option>' for k,v in [("performance","Performance – HX Low"),("quality","Qualität – HX High"),("software","Software – High")])
             status="Aktiv" if active() else "Gestoppt"
+            audio_checked="checked" if audio_enabled() else ""
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
             version=html.escape(player_version())
-        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><a href="https://ndi.video/" style="color:#8abfff">NDI®</a>-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p><small>NDI® is a registered trademark of Vizrt NDI AB.</small></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+        self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>body{font:16px system-ui;background:#10151d;color:#eef2f7;max-width:560px;margin:48px auto;padding:20px}main{background:#1b2430;padding:24px;border-radius:12px}label{display:block;margin:20px 0 8px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:6px;border:1px solid #536173;background:#111923;color:inherit;width:100%}button{margin-top:14px;cursor:pointer}button.primary{background:#2463a5}small{color:#aab8c8}</style><main><h1>PiNdiDecoder</h1><small>Installierte Player-Version: '''+version+'''</small><p>Player: '''+status+'''</p><pre id="live" style="white-space:pre-wrap">Live-Diagnose lädt…</pre><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><a href="https://ndi.video/" style="color:#8abfff">NDI®</a>-Quelle</label><input name="source" id="source" list="sources" value="'''+source+'''" required><datalist id="sources"></datalist><button type="button" onclick="scan()">Quellen suchen</button><small id="scan"></small><label>Profil</label><select name="profile">'''+options+'''</select><label><input style="width:auto" type="checkbox" name="autostart" value="1" '''+autostart+'''> Wiedergabe beim Booten starten</label><button class="primary" name="action" value="start">Übernehmen / Starten</button><button name="action" value="stop" formnovalidate>Stoppen</button><button name="action" value="update" formnovalidate>GitHub-Update installieren</button><button name="action" value="rollback" formnovalidate>Vorherige Version wiederherstellen</button></form><form method="post"><input type="hidden" name="csrf" value="'''+csrf+'''"><label><input style="width:auto" type="checkbox" name="audio" value="1" '''+audio_checked+'''> HDMI-Ton für alle Quellen aktivieren</label><button name="action" value="audio">Toneinstellung speichern</button></form><p><a style="color:#8abfff" href="/password">Passwort ändern</a></p><small>NDI® is a registered trademark of Vizrt NDI AB.</small></main><script>async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
@@ -447,6 +461,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
                     return
+                elif action=="audio":
+                    set_audio_enabled(form.get("audio")==["1"])
                 elif action=="start":
                     source=form["source"][0].strip()
                     profile=form["profile"][0]
