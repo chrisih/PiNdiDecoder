@@ -22,17 +22,22 @@ static uint32_t plane_id, crtc_id;
 static unsigned rate_n, rate_d;
 static int (*system_ioctl)(int,unsigned long,...);
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t present_cv=PTHREAD_COND_INITIALIZER;
 static pthread_once_t resolve_once=PTHREAD_ONCE_INIT;
-static int drm=-1, decoder=-1, active=-1;
+static pthread_t presenter_thread;
+static int presenter_running, presenter_stop;
+static int drm=-1, decoder=-1, active=-1, queued_slot=-1;
 static unsigned crtc_index, imported_count;
-static uint64_t frames, segment_frames;
+static uint64_t frames, segment_frames, dropped_stale;
 static uint64_t origin, last_update;
-static struct { uint32_t handle,fb; } slots[VIDEO_MAX_FRAME];
+static struct {
+    uint32_t handle, fb;
+    int dmabuf_refs;
+    int ffmpeg_released;
+    struct v4l2_buffer saved_buf;
+    struct v4l2_plane saved_planes[VIDEO_MAX_PLANES];
+} slots[VIDEO_MAX_FRAME];
 static struct v4l2_pix_format_mplane layout;
-/* FFmpeg may release the displayed AVFrame before the next scanout. */
-static struct v4l2_buffer held;
-static struct v4l2_plane held_planes[VIDEO_MAX_PLANES];
-static int held_valid;
 
 static void fail(const char *where) {
     perror(where);
@@ -159,6 +164,8 @@ static void atomic_present(uint32_t fb) {
     close(fence);
 }
 
+static void *presenter_loop(void *unused);
+
 static void initialize(int fd,const struct v4l2_buffer *b) {
     const char *num=getenv("PINDI_DMABUF_RATE_NUM"), *den=getenv("PINDI_DMABUF_RATE_DEN");
     rate_n=num?strtoul(num,NULL,10):0;
@@ -191,10 +198,14 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
         fail("find active HDMI NV12 plane");
     }
     drmModeCrtcPtr crtc=drmModeGetCrtc(drm,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height) {
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+       (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
         errno=ENODEV;
-        fail("active HDMI is not 1080p");
+        fail("active HDMI is not progressive 1080p");
     }
+    fprintf(stderr,"DMABUF HDMI mode %ux%u %.3f Hz\n",crtc->width,crtc->height,
+            crtc->mode.htotal && crtc->mode.vtotal ?
+            1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
     drmModeFreeCrtc(crtc);
     drmModeRes *resources=drmModeGetResources(drm);
     if(!resources) fail("get KMS resources");
@@ -205,8 +216,11 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
     drmModeFreeResources(resources);
     const char *atomic_setting=getenv("PINDI_DMABUF_ATOMIC");
     atomic_enabled=(!atomic_setting || strcmp(atomic_setting,"0")!=0) && atomic_setup();
-    fprintf(stderr,"DMABUF presentation=%s\n",atomic_enabled?"atomic fence":"legacy vblank");
+    fprintf(stderr,"DMABUF presentation=%s (async mailbox)\n",atomic_enabled?"atomic fence":"legacy vblank");
     decoder=fd;
+    presenter_stop=0;
+    if(pthread_create(&presenter_thread,NULL,presenter_loop,NULL)!=0) fail("start presenter thread");
+    presenter_running=1;
     fprintf(stderr,"DMABUF mode NV12 %ux%u stride=%u\n",layout.width,layout.height,
             layout.plane_fmt[0].bytesperline);
 }
@@ -230,40 +244,94 @@ static void import_frame(int fd,const struct v4l2_buffer *b) {
         fail("create imported framebuffer");
     ++imported_count;
 }
-static void present(int fd,const struct v4l2_buffer *b) {
+static void release_slot_locked(int idx) {
+    if(idx<0 || idx>=VIDEO_MAX_FRAME) return;
+    slots[idx].dmabuf_refs=0;
+    if(slots[idx].ffmpeg_released) {
+        slots[idx].ffmpeg_released=0;
+        if(decoder>=0 && system_ioctl(decoder,VIDIOC_QBUF,&slots[idx].saved_buf)<0)
+            fail("return retired capture buffer");
+    }
+}
+static void *presenter_loop(void *unused) {
+    (void)unused;
+    const uint64_t frame_ns=(uint64_t)rate_d*1000000000ULL/rate_n;
+    pthread_mutex_lock(&lock);
+    for(;;) {
+        while(queued_slot<0 && !presenter_stop)
+            pthread_cond_wait(&present_cv,&lock);
+        if(presenter_stop) break;
+        int next=queued_slot;
+        queued_slot=-1;
+        uint32_t fb=slots[next].fb;
+        pthread_mutex_unlock(&lock);
+
+        uint64_t start;
+        if(atomic_enabled) {
+            start=now_ns();
+            atomic_present(fb);
+        } else {
+            uint64_t now=now_ns();
+            if(!origin) origin=now;
+            uint64_t ticks=segment_frames++*rate_d;
+            uint64_t target=origin+ticks/rate_n*1000000000ULL+(ticks%rate_n)*1000000000ULL/rate_n;
+            if(now>target+frame_ns || target>now+2*frame_ns) {
+                origin=now;
+                segment_frames=1;
+                target=now;
+            }
+            if(target>now) wait_until(target);
+            start=now_ns();
+            if(drmModeSetPlane(drm,plane_id,crtc_id,fb,0,0,0,width,height,
+                               0,0,width<<16,height<<16)<0) fail("update imported plane");
+            wait_vblank();
+        }
+        uint64_t end=now_ns();
+
+        pthread_mutex_lock(&lock);
+        if(active>=0) release_slot_locked(active);
+        active=next;
+        fprintf(stderr,"DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",++frames,
+                last_update?end-last_update:0,end-start);
+        last_update=end;
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+static void enqueue_present(int fd,const struct v4l2_buffer *b) {
     if(decoder==-1) initialize(fd,b);
     if(decoder!=fd) return;
-    if(b->index>=VIDEO_MAX_FRAME || !b->m.planes || !b->length || (int)b->index==active) {
+    if(b->index>=VIDEO_MAX_FRAME || !b->m.planes || !b->length || slots[b->index].dmabuf_refs) {
         errno=EINVAL;
         fail("invalid or still-presented buffer returned by decoder");
     }
     if(!slots[b->index].fb) import_frame(fd,b);
-    uint64_t start;
-    if(atomic_enabled) {
-        start=now_ns();
-        atomic_present(slots[b->index].fb);
-    } else {
-        if(!origin) origin=now_ns();
-        uint64_t ticks=segment_frames++*rate_d;
-        wait_until(origin+ticks/rate_n*1000000000+(ticks%rate_n)*1000000000/rate_n);
-        start=now_ns();
-        if(drmModeSetPlane(drm,plane_id,crtc_id,slots[b->index].fb,0,0,0,width,height,
-                           0,0,width<<16,height<<16)<0) fail("update imported plane");
-        wait_vblank();
+    slots[b->index].dmabuf_refs=1;
+    slots[b->index].ffmpeg_released=0;
+    if(queued_slot>=0) {
+        release_slot_locked(queued_slot);
+        ++dropped_stale;
     }
-    /* The completed switch has retired the previous V4L2 buffer. */
-    if(held_valid) {
-        if(system_ioctl(decoder,VIDIOC_QBUF,&held)<0) fail("return retired capture buffer");
-        held_valid=0;
-    }
-    active=(int)b->index;
-    uint64_t end=now_ns();
-    fprintf(stderr,"DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",++frames,
-            last_update?end-last_update:0,end-start);
-    last_update=end;
+    queued_slot=(int)b->index;
+    pthread_cond_signal(&present_cv);
 }
-static void shutdown_plane(void) {
-    if(drm<0) return;
+static void shutdown_plane_unlocked(int expected_fd) {
+    pthread_mutex_lock(&lock);
+    if(drm<0 || (expected_fd>=0 && decoder!=expected_fd)) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    if(presenter_running) {
+        presenter_stop=1;
+        pthread_cond_signal(&present_cv);
+        pthread_mutex_unlock(&lock);
+        pthread_join(presenter_thread,NULL);
+        pthread_mutex_lock(&lock);
+        presenter_running=0;
+        presenter_stop=0;
+    }
+    queued_slot=-1;
+    active=-1;
     if(drmModeSetPlane(drm,plane_id,crtc_id,0,0,0,0,0,0,0,0,0,0)==0) wait_vblank();
     for(unsigned i=0;i<VIDEO_MAX_FRAME;++i) {
         if(slots[i].fb) drmModeRmFB(drm,slots[i].fb);
@@ -276,12 +344,13 @@ static void shutdown_plane(void) {
     memset(slots,0,sizeof(slots));
     origin=0;
     segment_frames=0;
-    drm=decoder=active=-1;
-    held_valid=0;
-    fprintf(stderr,"DMABUF presented=%" PRIu64 " unique_imports=%u\n",frames,imported_count);
+    drm=decoder=-1;
+    fprintf(stderr,"DMABUF presented=%" PRIu64 " unique_imports=%u dropped_stale=%" PRIu64 "\n",
+            frames,imported_count,dropped_stale);
+    pthread_mutex_unlock(&lock);
 }
 static void at_exit(void) __attribute__((destructor));
-static void at_exit(void) { shutdown_plane(); }
+static void at_exit(void) { shutdown_plane_unlocked(-1); }
 
 static void resolve_ioctl(void) {
     system_ioctl=dlsym(RTLD_NEXT,"ioctl");
@@ -296,15 +365,16 @@ int ioctl(int fd,unsigned long request,void *arg) {
     if(request==VIDIOC_QBUF && arg) {
         const struct v4l2_buffer *b=arg;
         pthread_mutex_lock(&lock);
-        if(fd==decoder && b->type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && (int)b->index==active) {
-            if(held_valid || !b->m.planes || !b->length || b->length>VIDEO_MAX_PLANES) {
+        if(fd==decoder && b->type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+           b->index<VIDEO_MAX_FRAME && slots[b->index].dmabuf_refs>0) {
+            if(slots[b->index].ffmpeg_released || !b->m.planes || !b->length || b->length>VIDEO_MAX_PLANES) {
                 errno=EINVAL;
                 fail("duplicate or invalid retained buffer");
             }
-            held=*b;
-            memcpy(held_planes,b->m.planes,b->length*sizeof(*held_planes));
-            held.m.planes=held_planes;
-            held_valid=1;
+            slots[b->index].saved_buf=*b;
+            memcpy(slots[b->index].saved_planes,b->m.planes,b->length*sizeof(struct v4l2_plane));
+            slots[b->index].saved_buf.m.planes=slots[b->index].saved_planes;
+            slots[b->index].ffmpeg_released=1;
             pthread_mutex_unlock(&lock);
             return 0;
         }
@@ -314,9 +384,7 @@ int ioctl(int fd,unsigned long request,void *arg) {
        (request==VIDIOC_REQBUFS &&
         ((const struct v4l2_requestbuffers*)arg)->type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
         ((const struct v4l2_requestbuffers*)arg)->count==0))) {
-        pthread_mutex_lock(&lock);
-        if(fd==decoder) shutdown_plane();
-        pthread_mutex_unlock(&lock);
+        shutdown_plane_unlocked(fd);
     }
     int rc=system_ioctl(fd,request,arg);
     int saved=errno;
@@ -325,7 +393,7 @@ int ioctl(int fd,unsigned long request,void *arg) {
         if(b->type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && b->memory==V4L2_MEMORY_MMAP &&
            !(b->flags&V4L2_BUF_FLAG_ERROR) && b->length && b->m.planes && b->m.planes[0].bytesused) {
             pthread_mutex_lock(&lock);
-            present(fd,b);
+            enqueue_present(fd,b);
             pthread_mutex_unlock(&lock);
         }
     }

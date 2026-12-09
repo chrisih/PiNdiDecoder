@@ -52,7 +52,7 @@ jobs:
             test -n "$lib"
             echo "Selected SDK library: $lib"
             cmake -S . -B build -DPINDI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}+${GITHUB_SHA:0:8}" -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
-            cmake -S . -B build -DPINDI_BUILD_HX_OUTPUT=ON
+            cmake -S . -B build -DPINDI_BUILD_HX_OUTPUT=ON -DCMAKE_C_FLAGS="-mcpu=cortex-a53" -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG"
             cmake --build build -j2
             mkdir -p dist
             install -m755 build/pindi dist/pindi
@@ -68,6 +68,8 @@ jobs:
             python3 experiments/advanced-hx/package_ui.py build dist/webui.py
             cp README.md install.sh quiet-hdmi-boot.py dist/
             cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp
+            mkdir -p dist/advanced-speedhq
+            cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp dist/advanced-speedhq/
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4

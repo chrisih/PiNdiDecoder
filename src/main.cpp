@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include "display.hpp"
+#include "latency_stats.hpp"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -178,41 +179,22 @@ bool validDisplayFrame(const NDIlib_video_frame_v2_t& frame) {
         frame.xres%2==0 && frame.line_stride_in_bytes>=frame.xres*(isBgr(frame)?4:2);
 }
 
-void convertBgr(const NDIlib_video_frame_v2_t& frame,std::vector<uint8_t>& output) {
-    const int stride=frame.xres*2;
-    output.resize(static_cast<size_t>(stride)*frame.yres);
-    const bool hd=frame.yres>=720;
-    const int rY=hd?47:66,gY=hd?157:129,bY=hd?16:25;
-    const int rU=hd?-26:-38,gU=hd?-87:-74;
-    const int gV=hd?-102:-94,bV=hd?-10:-18;
-    const auto byte=[](int value){return static_cast<uint8_t>(std::clamp(value,0,255));};
-    for(int y=0;y<frame.yres;++y) {
-        const auto* src=frame.p_data+static_cast<size_t>(y)*frame.line_stride_in_bytes;
-        auto* dst=output.data()+static_cast<size_t>(y)*stride;
-        for(int x=0;x<frame.xres;x+=2,src+=8,dst+=4) {
-            const int b=src[0]+src[4],g=src[1]+src[5],r=src[2]+src[6];
-            dst[0]=byte((128*512+rU*r+gU*g+112*b+256)/512);
-            dst[2]=byte((128*512+112*r+gV*g+bV*b+256)/512);
-            dst[1]=byte(16+(rY*src[2]+gY*src[1]+bY*src[0]+128)/256);
-            dst[3]=byte(16+(rY*src[6]+gY*src[5]+bY*src[4]+128)/256);
-        }
-    }
-}
-
 // Own SDK frames until the display worker has finished reading their pixels.
 struct LatestFrame {
     NDIlib_recv_instance_t receiver=nullptr;
     NDIlib_video_frame_v2_t video{};
+    Clock::time_point received{};
     LatestFrame()=default;
     LatestFrame(const LatestFrame&)=delete;
     LatestFrame& operator=(const LatestFrame&)=delete;
     void reset() {
         if(receiver) NDIlib_recv_free_video_v2(receiver,&video);
-        receiver=nullptr; video={};
+        receiver=nullptr; video={}; received={};
     }
     void swap(LatestFrame& other) noexcept {
         std::swap(receiver,other.receiver);
         std::swap(video,other.video);
+        std::swap(received,other.received);
     }
     ~LatestFrame(){reset();}
 };
@@ -224,6 +206,8 @@ class Playback {
 public:
     std::atomic<uint64_t> shown{0}, replaced{0};
     std::atomic<bool> failed{false}, hdmiWaiting{false};
+    // Age from SDK hand-over until the plane update has completed, and the copy/update cost.
+    LatencyStats age, showTime;
 private:
     std::thread worker;
 public:
@@ -264,10 +248,14 @@ public:
                 }
                 display->resize(v.xres,v.yres);
                 try {
-                    const bool rgb=isBgr(v);
-                    if(rgb) convertBgr(v,converted);
-                    display->show(rgb?converted.data():v.p_data,rgb?v.xres*2:v.line_stride_in_bytes,
-                                  v.xres,v.yres,v.picture_aspect_ratio);
+                    const auto showStart=Clock::now();
+                    if(isBgr(v))
+                        display->showBgr(v.p_data,v.line_stride_in_bytes,v.xres,v.yres,v.picture_aspect_ratio,converted);
+                    else
+                        display->show(v.p_data,v.line_stride_in_bytes,v.xres,v.yres,v.picture_aspect_ratio);
+                    const auto shownAt=Clock::now();
+                    age.add(std::chrono::duration<double,std::milli>(shownAt-frame.received).count());
+                    showTime.add(std::chrono::duration<double,std::milli>(shownAt-showStart).count());
                     ++shown;
                     planeFailed=false;
                     hdmiWaiting=false;
@@ -293,13 +281,13 @@ public:
             cv.notify_all();
         }
     }) {}
-    void submit(NDIlib_recv_instance_t receiver, NDIlib_video_frame_v2_t& v) {
+    void submit(NDIlib_recv_instance_t receiver, NDIlib_video_frame_v2_t& v, Clock::time_point received) {
         LatestFrame discarded;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if(ready) ++replaced;
             discarded.swap(pending);
-            pending.receiver=receiver; pending.video=v;
+            pending.receiver=receiver; pending.video=v; pending.received=received;
             v={}; // ownership transferred; caller must not free
             ready=true;
         }
@@ -472,7 +460,7 @@ int main(int argc, char** argv) {
                     std::cout << "Saved pindi-snapshot.ppm (before HDMI conversion)\n";
                     stop=1;
                 }
-                if (play) playback->submit(receiver,video);
+                if (play) playback->submit(receiver,video,lastVideo);
                 ++frames; ++total;
             } catch (const std::exception& e) {
                 std::cerr << e.what() << '\n';
@@ -530,6 +518,8 @@ int main(int argc, char** argv) {
                 std::cout<<" display_fps="<<(shown-lastShown)/elapsed
                          <<" latest_replaced="<<playback->replaced.load()
                          <<" hdmi_waiting="<<playback->hdmiWaiting.load();
+                LatencyStats::print(std::cout,"age",playback->age.take());
+                LatencyStats::print(std::cout,"show",playback->showTime.take());
                 lastShown=shown;
             }
             if(diagnostics) {

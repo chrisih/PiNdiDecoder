@@ -50,7 +50,7 @@ bash experiments/advanced-hx/run.sh build 'NDI source name' 30 97 98 30000/1001
 
 The program expects an Annex B H.264 source and an active 1920 ? 1080 HDMI mode. Supply the actual source frame rate. The diagnostic runner uses a fixed frame cadence and a raw video pipe. It measures packet acquisition and DRM updates, and requires timestamp-aware playback and reconnect handling before service integration.
 
-The receiver requests a keyframe after an initial video silence of six seconds when a connection exists. It buffers up to 64 compressed packets and 8 MiB between acquisition and the decoder pipe. If the limit is reached, capture stops with an explicit error and the writer drains the packets already queued.
+The receiver requests a keyframe after an initial video silence of six seconds when a connection exists. It holds at most 64 compressed packets and 8 MiB between acquisition and the decoder pipe, but only for a short time: if the oldest queued packet is older than `PINDI_HX_MAX_QUEUE_MS` (default 100 ms, range 20–2000) or the queue is full, the receiver discards the queued packets, requests a keyframe and resumes at the next keyframe instead of letting latency grow. The receiver appends an H.264 access unit delimiter after each packet so FFmpeg's raw H.264 parser releases the picture immediately instead of waiting for the next packet. Set `PINDI_HX_AUD=0` to compare without it. The receiver reports the source FourCC and scan type once and exits with status 3 for Full NDI (SpeedHQ) or interlaced sources.
 
 For a local service deployment, install the two Advanced executables and
 `experiments/advanced-hx/service.py` in `/opt/pindi-advanced`, together with the
@@ -63,22 +63,105 @@ Quality falls back to the standard player. Transient errors are handled by the
 existing service restart policy. The Advanced SDK runtime is obtained separately
 from its vendor.
 
-The Quality service starts with DMA-BUF if the module is installed. It loads the
-module only in its FFmpeg subprocess. The module imports the decoder capture
-buffers into DRM and returns them to V4L2 after a later buffer is scanned out.
-If direct output fails to start, the supervisor can still try NV12 copy.
-After direct playback starts, a video or HDMI stall triggers a short HX Low
+By default the Quality service plays HX through the FFmpeg DMA-BUF module
+(`output=dmabuf`) and falls back to NV12 copy (`output=nv12_copy`). An
+in-process V4L2 M2M + DRM Atomic pipeline (`pindi-advanced-hx-receive --drm`,
+`output=v4l2_dmabuf`) is available as an opt-in, see
+[Optional playback paths](#optional-playback-paths). It feeds compressed H.264
+Annex-B access units directly into `/dev/video10` (`bcm2835-codec`), exports
+`V4L2_PIX_FMT_NV12` capture buffers as DMA-BUFs into `vc4` DRM with
+`OUT_FENCE_PTR` scanout synchronization, and skips the `ffmpeg` subprocess, pipe
+and `LD_PRELOAD` wrapper. `PINDI_DMABUF=0` selects the copy pipeline explicitly
+and takes precedence over `PINDI_HX_PIPELINE`.
+After DMA-BUF playback starts, a video or HDMI stall triggers a short HX Low
 probe without opening HDMI. If the probe receives video, one replacement
 Advanced receiver is prepared while the current output still owns HDMI. The
 supervisor hands HDMI to the replacement DMA-BUF pipeline once a keyframe is
 ready. If recovery fails or the replacement stalls, it falls back to HX Low.
-Set `PINDI_DMABUF=0` in the service environment to select the copy pipeline
-explicitly. The standard build and HX Low have no dependency on the module.
+The standard build and HX Low have no dependency on the module.
 
 On KMS devices that expose an out-fence, the DMA-BUF module waits for the current
 scanout confirmation and uses source delivery for pacing. On devices without
 the required atomic properties it keeps the legacy vblank path. Set
 `PINDI_DMABUF_ATOMIC=0` to select the legacy timing explicitly.
+
+Both HX outputs require an active progressive 1920 × 1080 mode and log its
+refresh rate. For HX tests, select the HDMI mode with the kernel parameter
+`video=HDMI-A-1:1920x1080@60` (or `@30`) and compare both.
+
+### Full NDI in the Quality profile
+
+The Quality service selects the player by source format:
+
+| Source | Player |
+|---|---|
+| H.264 (HX), progressive 1080p | Advanced HX pipeline (DMA-BUF or NV12 copy) |
+| SpeedHQ (Full NDI) | standard player (`--hwdec --play`); `pindi-advanced-speedhq` only if enabled and `--check` succeeds |
+| Other formats or interlaced | standard player (`--hwdec --play`) |
+
+The direct SpeedHQ player is opt-in (`PINDI_FULL_NDI_PLAYER=speedhq`, see
+[Optional playback paths](#optional-playback-paths)). It needs a SpeedHQ
+decoder with slice threads, which FFmpeg provides from version 7.1 (Trixie).
+With FFmpeg 5.1 (Bookworm) the check fails and Full NDI uses the standard
+player. `install.sh --advanced-sdk` builds the player when libdrm and
+libavcodec development files are available. See
+[experiments/speedhq/README.md](experiments/speedhq/README.md) for its settings
+and Pi 3B measurements. `PINDI_SPEEDHQ_THREADS` (`slice` by default, or
+`frame`) selects the threading mode. `frame` decodes several frames in parallel
+for more throughput but delays every picture by three frames; compare the modes
+with `display_fps`, `age_p50_ms` and `lost_pct` in the `fps=` line.
+
+### Optional playback paths
+
+By default the Quality service keeps the established playback paths: the FFmpeg
+DMA-BUF module (or NV12 copy) for HX and the standard player for Full NDI. Two
+newer paths are opt-in and selected with environment variables of the service:
+
+| Variable | Values | Effect |
+|---|---|---|
+| `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
+| `PINDI_FULL_NDI_PLAYER` | `standard` (default), `speedhq` | `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
+| `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
+
+Unknown values are ignored with a warning in the journal, and the service logs
+the active selection at start (`[advanced] playback paths: ...`). Set the
+variables with a systemd drop-in:
+
+```sh
+sudo systemctl edit pindi-player.service
+```
+
+```ini
+[Service]
+Environment=PINDI_FULL_NDI_PLAYER=speedhq
+Environment=PINDI_SPEEDHQ_THREADS=frame
+```
+
+`systemctl edit` reloads systemd; apply the change with
+`sudo systemctl restart pindi-player.service`. To return to the defaults, remove
+`/etc/systemd/system/pindi-player.service.d/override.conf`, run
+`sudo systemctl daemon-reload` and restart the service.
+
+While the Quality service runs, it sets the CPU governor to `performance`
+(`PINDI_CPU_GOVERNOR=0` disables this) and restores the previous governor when
+it exits or hands over to the standard player.
+
+### Latency metrics
+
+All players print `age_p50_ms`, `age_p95_ms` and `age_max_ms` (or a subset) in
+their `fps=` lines, and the web UI shows the local latency. *Local* means from
+the SDK hand-over to the completed HDMI update; network and sender latency are
+not included. The standard player, the SpeedHQ player and the in-process HX
+`v4l2_dmabuf` pipeline (`age_kind=measured`) measure each frame directly via V4L2
+timestamp propagation and KMS out-fence completion. The fallback FFmpeg HX
+pipeline cannot follow a frame through FFmpeg and reports an estimate
+(`age_kind=estimate`): queue age plus frames between pipe and display.
+`max_frame_interval_ms` and `max_present_ms` are maxima of the last interval.
+For end-to-end values, film a running clock on the sender screen and the HDMI
+output with one camera and compare the two times over several frames.
+
+`PINDI_HDMI_REFRESH` (20–120) makes the standard and SpeedHQ players prefer an
+HDMI mode with that refresh rate, for example `30` or `60`.
 
 ### Standard playback profiles
 

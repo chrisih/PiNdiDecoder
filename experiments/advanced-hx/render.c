@@ -95,6 +95,33 @@ static int allocate(int fd, struct buffer *b, uint32_t format) {
     }
     return drmModeAddFB2(fd,width,height,format,handles,pitches,offsets,&b->fb,0);
 }
+static void copy_wc_64b(unsigned char *dst, const unsigned char *src, size_t bytes) {
+#if defined(__aarch64__)
+    if((((uintptr_t)dst|(uintptr_t)src)&15u)==0 && bytes>=64) {
+        size_t bulk=bytes&~(size_t)63;
+        const unsigned char *s=src;
+        unsigned char *d=dst;
+        size_t rem=bulk;
+        __asm__ volatile(
+            "1:\n\t"
+            "prfm pldl1strm, [%[s], #384]\n\t"
+            "ldp q0, q1, [%[s]]\n\t"
+            "ldp q2, q3, [%[s], #32]\n\t"
+            "add %[s], %[s], #64\n\t"
+            "stp q0, q1, [%[d]]\n\t"
+            "stp q2, q3, [%[d], #32]\n\t"
+            "add %[d], %[d], #64\n\t"
+            "subs %[rem], %[rem], #64\n\t"
+            "b.ne 1b\n\t"
+            : [s] "+r"(s), [d] "+r"(d), [rem] "+r"(rem)
+            :
+            : "v0", "v1", "v2", "v3", "memory", "cc");
+        if(bytes>bulk) memcpy(dst+bulk,src+bulk,bytes-bulk);
+        return;
+    }
+#endif
+    memcpy(dst,src,bytes);
+}
 static int upload(const unsigned char *source, struct buffer *b, uint32_t format) {
     unsigned pitch=b->storage.pitch;
     unsigned planes=format==DRM_FORMAT_NV12?2:3;
@@ -103,10 +130,17 @@ static int upload(const unsigned char *source, struct buffer *b, uint32_t format
         unsigned rows=plane?height/2:height;
         unsigned row_width=(plane && planes==3)?width/2:width;
         unsigned stride=(plane && planes==3)?pitch/2:pitch;
-        for(unsigned row=0;row<rows;++row) {
-            memcpy(dest,source,row_width);
-            dest+=stride;
-            source+=row_width;
+        if(stride==row_width) {
+            size_t total=(size_t)row_width*rows;
+            copy_wc_64b(dest,source,total);
+            dest+=total;
+            source+=total;
+        } else {
+            for(unsigned row=0;row<rows;++row) {
+                copy_wc_64b(dest,source,row_width);
+                dest+=stride;
+                source+=row_width;
+            }
         }
     }
     return 0;
@@ -136,18 +170,21 @@ int main(int argc,char **argv) {
     }
     if(getenv("PINDI_HX_SERVICE")) setvbuf(stdout,NULL,_IOLBF,0);
     drmModeCrtcPtr crtc=drmModeGetCrtc(fd,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height) {
-        fputs("An active 1920x1080 CRTC is required\n",stderr);
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+       (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
+        fputs("An active 1920x1080 progressive CRTC is required\n",stderr);
         if(crtc) drmModeFreeCrtc(crtc);
         goto cleanup;
     }
-    fprintf(stderr,"KMS mode clock=%u kHz, totals=%ux%u\n",crtc->mode.clock,crtc->mode.htotal,crtc->mode.vtotal);
+    fprintf(stderr,"KMS mode clock=%u kHz, totals=%ux%u, refresh=%.3f Hz\n",crtc->mode.clock,crtc->mode.htotal,crtc->mode.vtotal,
+            crtc->mode.htotal && crtc->mode.vtotal ? 1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
     drmModeFreeCrtc(crtc);
     for(unsigned i=0;i<buffers;++i) {
         if(allocate(fd,&fb[i],format)<0) { perror("allocate KMS framebuffer"); goto cleanup; }
     }
+    const uint64_t frame_ns=(uint64_t)rate_d*1000000000ULL/rate_n;
     uint64_t origin=0, previous=0;
-    uint64_t frames=0;
+    uint64_t frames=0, paced_frames=0;
     for(;;) {
         struct buffer *b=&fb[frames%buffers];
         const int contiguous=b->storage.pitch==width;
@@ -158,9 +195,16 @@ int main(int argc,char **argv) {
             break;
         }
         if(!contiguous) upload(frame,b,format);
-        if(!origin) origin=now_ns();
-        const uint64_t ticks=frames*rate_d;
-        wait_until(origin+ticks/rate_n*1000000000+(ticks%rate_n)*1000000000/rate_n);
+        uint64_t now=now_ns();
+        if(!origin) origin=now;
+        const uint64_t ticks=paced_frames++*rate_d;
+        uint64_t target_ns=origin+ticks/rate_n*1000000000ULL+(ticks%rate_n)*1000000000ULL/rate_n;
+        if(now>target_ns+frame_ns || target_ns>now+2*frame_ns) {
+            origin=now;
+            paced_frames=1;
+            target_ns=now;
+        }
+        if(target_ns>now) wait_until(target_ns);
         uint64_t start=now_ns();
         if(drmModeSetPlane(fd,plane_id,crtc_id,b->fb,0,0,0,width,height,
                            0,0,width<<16,height<<16)<0) {
