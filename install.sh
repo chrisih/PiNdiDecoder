@@ -147,6 +147,12 @@ if [[ -n $advanced_sdk ]]; then
   grep -Fq "$stage/libndi_advanced.so.6" <<< "$deps"
   if grep -q 'not found' <<< "$deps"; then echo "$deps"; exit 1; fi
   LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-hx-receive" --check-drm
+  isp_source="$tmp/player/advanced-speedhq/isp.cpp"
+  if [[ ! -f $isp_source ]]; then isp_source="$script_dir/experiments/sdk-isp/player.cpp"; fi
+  if [[ -f $isp_source ]]; then
+    g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread "${hx_includes[@]}" -isystem "$(dirname "$header")" \
+      "$isp_source" "$stage/libndi_advanced.so.6" $hx_drm_flags -Wl,-rpath,'$ORIGIN' -o "$stage/pindi-sdk-isp"
+  fi
   # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
   speedhq_dir="$tmp/player/advanced-speedhq"
   if [[ ! -f $speedhq_dir/pipeline.cpp ]]; then speedhq_dir=""; fi
@@ -198,6 +204,9 @@ if [[ -n $stage ]]; then
   sudo install -d -m755 /opt/pindi-advanced
   install_atomic 644 "$stage/libndi_advanced.so.6" /opt/pindi-advanced/libndi_advanced.so.6
   install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
+  if [[ -f $stage/pindi-sdk-isp ]]; then
+    install_atomic 755 "$stage/pindi-sdk-isp" /opt/pindi-advanced/pindi-sdk-isp
+  fi
   if [[ -f $stage/pindi-advanced-speedhq ]]; then
     install_atomic 755 "$stage/pindi-advanced-speedhq" /opt/pindi-advanced/pindi-advanced-speedhq
   else

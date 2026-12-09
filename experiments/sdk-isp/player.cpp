@@ -85,7 +85,8 @@ struct Isp {
 }
 int main(int argc,char** argv) try {
     int seconds=30;
-    if (argc==3) {
+    const bool continuous=argc==3 && std::strcmp(argv[2],"--continuous")==0;
+    if (argc==3 && !continuous) {
         const auto end=argv[2]+std::strlen(argv[2]);
         const auto result=std::from_chars(argv[2],end,seconds);
         if (result.ec!=std::errc{} || result.ptr!=end || seconds<1 || seconds>3600) return 2;
@@ -107,14 +108,15 @@ int main(int argc,char** argv) try {
     using Clock=std::chrono::steady_clock;
     auto deadline=Clock::now()+std::chrono::seconds(8), start=deadline;
     std::vector<double> ages;
-    unsigned shown=0, submitted=0; int previous=-1;
+    auto report=Clock::now();
+    uint64_t reported=0, shown=0, submitted=0; int previous=-1;
     std::vector<NDIlib_video_frame_v2_t> pending(isp.slots.size());
     auto drain=[&](void*) {
         for (auto type:{input,capture}) ioctl(isp.fd,VIDIOC_STREAMOFF,&type);
         for (auto& frame:pending) if (frame.p_data) NDIlib_recv_free_video_v2(rx,&frame);
     };
     std::unique_ptr<void,decltype(drain)> cleanup(&isp,drain);
-    while (!shown || Clock::now()-start<std::chrono::seconds(seconds)) {
+    while (continuous || !shown || Clock::now()-start<std::chrono::seconds(seconds)) {
         NDIlib_video_frame_v2_t v{};
         if (NDIlib_recv_capture_v3(rx,&v,nullptr,nullptr,200)!=NDIlib_frame_type_video) {
             if (Clock::now()>deadline) throw std::runtime_error("source silent");
@@ -164,6 +166,22 @@ int main(int argc,char** argv) try {
             control(isp.fd,VIDIOC_QBUF,&recycle);
         }
         previous=index; ++shown;
+        if (continuous && completed-report>=std::chrono::seconds(1)) {
+            NDIlib_recv_performance_t drops{};
+            NDIlib_recv_get_performance(rx,nullptr,&drops);
+            const double fps=(shown-reported)/std::chrono::duration<double>(completed-report).count();
+            std::cout<<"fps="<<fps<<" display_fps="<<fps<<" shown="<<shown
+                     <<" sdk_video_drops="<<drops.video_frames<<" output=isp_nv12";
+            if (!ages.empty()) {
+                std::sort(ages.begin(),ages.end());
+                std::cout<<" age_p50_ms="<<ages[(ages.size()-1)/2]
+                         <<" age_p95_ms="<<ages[(95*ages.size()+99)/100-1];
+            }
+            std::cout<<std::endl;
+            ages.clear();
+            reported=shown;
+            report=completed;
+        }
     }
     NDIlib_recv_performance_t total{},drops{};
     NDIlib_recv_get_performance(rx,&total,&drops);

@@ -18,7 +18,7 @@ SAVED_GOVERNORS = []
 STANDARD_PLAYER = "/usr/local/bin/pindi"
 # The newer playback paths are opt-in; the defaults keep the established behavior.
 HX_PIPELINES = ("ffmpeg", "auto", "direct")
-FULL_NDI_PLAYERS = ("standard", "speedhq")
+FULL_NDI_PLAYERS = ("isp", "standard", "speedhq")
 SPEEDHQ_THREADS = ("slice", "frame")
 
 
@@ -451,7 +451,7 @@ def forward_player_output(child, start_silence=FULL_NDI_START_SILENCE_S, run_sil
             limit = run_silence if state["running"] else start_silence
             if time.monotonic() - state["last"] > limit:
                 state["hung"] = True
-                print(f"[advanced] SpeedHQ player silent for {limit:g} s; stopping it", flush=True)
+                print(f"[advanced] Full NDI player silent for {limit:g} s; stopping it", flush=True)
                 child.terminate()
                 try:
                     child.wait(timeout=2)
@@ -500,7 +500,29 @@ def play_speedhq(source, threads):
 
 
 def play_full_ndi(source, player, threads):
-    """Hand a Full NDI source to the selected player; the standard player unless SpeedHQ was requested."""
+    """Run the selected Full NDI path with standard playback available as fallback."""
+    if player == "isp":
+        try:
+            child = subprocess.Popen([BUNDLE / "pindi-sdk-isp", source, "--continuous"],
+                                     stdout=subprocess.PIPE, env=dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE)))
+        except OSError as error:
+            print(f"[advanced] ISP unavailable: {error}", flush=True)
+        else:
+            def stop_isp(*_):
+                child.terminate()
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, stop_isp)
+            signal.signal(signal.SIGINT, stop_isp)
+            try:
+                status, hung = forward_player_output(child)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            print(f"[advanced] ISP stopped: status={status} watchdog={hung}", flush=True)
     if player == "speedhq":
         play_speedhq(source, threads)
     print("[advanced] using standard player for Full NDI", file=sys.stderr, flush=True)
@@ -536,7 +558,7 @@ def main():
     enable_performance_governor()
     source = sys.argv[1]
     hx_pipeline = read_choice("PINDI_HX_PIPELINE", HX_PIPELINES, "ffmpeg")
-    full_ndi_player = read_choice("PINDI_FULL_NDI_PLAYER", FULL_NDI_PLAYERS, "standard")
+    full_ndi_player = read_choice("PINDI_FULL_NDI_PLAYER", FULL_NDI_PLAYERS, "isp")
     speedhq_threads = read_choice("PINDI_SPEEDHQ_THREADS", SPEEDHQ_THREADS, "slice")
     paths = f"hx_pipeline={hx_pipeline} full_ndi_player={full_ndi_player}"
     if full_ndi_player == "speedhq":
