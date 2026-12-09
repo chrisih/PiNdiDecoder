@@ -15,6 +15,21 @@ TOOLS = Path(__file__).resolve().parent
 BUNDLE = Path(os.environ.get("PINDI_ADVANCED_RUNTIME", str(TOOLS)))
 STREAM = re.compile(r"first stream=1920x1080 nominal=(\d+)/(\d+)$")
 SAVED_GOVERNORS = []
+STANDARD_PLAYER = "/usr/local/bin/pindi"
+# The newer playback paths are opt-in; the defaults keep the established behavior.
+HX_PIPELINES = ("ffmpeg", "auto", "direct")
+FULL_NDI_PLAYERS = ("standard", "speedhq")
+SPEEDHQ_THREADS = ("slice", "frame")
+
+
+def read_choice(name, allowed, default):
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    if value not in allowed:
+        print(f"[advanced] ignoring {name}={value!r}; expected {'|'.join(allowed)}", file=sys.stderr, flush=True)
+        return default
+    return value
 
 
 def enable_performance_governor():
@@ -43,6 +58,12 @@ def restore_governors():
 
 
 atexit.register(restore_governors)
+
+
+def exec_standard_player(args, bandwidth):
+    """Replace this process with the standard player. execve skips atexit, so restore the CPU governors first."""
+    restore_governors()
+    os.execve(STANDARD_PLAYER, [STANDARD_PLAYER, *args], dict(os.environ, PINDI_BANDWIDTH=bandwidth))
 
 
 def proc_cpu_seconds(pids):
@@ -133,7 +154,7 @@ def probe_low(source, stop):
             received.set()
 
     probe = subprocess.Popen(
-        ["stdbuf", "-oL", "/usr/local/bin/pindi", "--diag", source],
+        ["stdbuf", "-oL", STANDARD_PLAYER, "--diag", source],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         env=dict(os.environ, PINDI_BANDWIDTH="low"),
     )
@@ -450,13 +471,10 @@ def forward_player_output(child, start_silence=FULL_NDI_START_SILENCE_S, run_sil
     return child.wait(), state["hung"]
 
 
-def play_full_ndi(source):
-    """Run the direct SpeedHQ player; fall back to the standard player if it cannot be used."""
+def play_speedhq(source, threads):
+    """Run the experimental SpeedHQ player; returns only when the standard player should take over."""
     player = BUNDLE / "pindi-advanced-speedhq"
     env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE))
-    threads = env.get("PINDI_SPEEDHQ_THREADS", "slice")
-    if threads not in ("slice", "frame"):
-        threads = "slice"
     if os.access(player, os.X_OK):
         try:
             check = subprocess.run([player, "--check"], env=env, stdout=subprocess.PIPE,
@@ -477,44 +495,72 @@ def play_full_ndi(source):
                 print("[advanced] SpeedHQ decoder lacks slice threads (FFmpeg 7.1 needed)", flush=True)
         except (OSError, subprocess.TimeoutExpired) as error:
             print(f"[advanced] SpeedHQ player unavailable: {error}", flush=True)
+    else:
+        print(f"[advanced] SpeedHQ player not built: {player}", flush=True)
+
+
+def play_full_ndi(source, player, threads):
+    """Hand a Full NDI source to the selected player; the standard player unless SpeedHQ was requested."""
+    if player == "speedhq":
+        play_speedhq(source, threads)
     print("[advanced] using standard player for Full NDI", file=sys.stderr, flush=True)
-    standard = "/usr/local/bin/pindi"
-    os.execve(standard, [standard, "--diag", "--play", source], dict(os.environ, PINDI_BANDWIDTH="high"))
+    exec_standard_player(["--diag", "--hwdec", "--play", source], "high")
 
 
-if __name__ == "__main__":
-    enable_performance_governor()
-    try:
-        source = sys.argv[1]
-        dmabuf_enabled = os.environ.get("PINDI_DMABUF") != "0"
-        pipeline_pref = os.environ.get("PINDI_HX_PIPELINE", "auto").strip().lower()
-        if dmabuf_enabled and pipeline_pref in ("auto", "direct") and supports_direct_v4l2_drm():
+def play_hx(source, pipeline):
+    """Play HX High: the opted-in direct pipeline first, then the established FFmpeg chain."""
+    dmabuf_enabled = os.environ.get("PINDI_DMABUF") != "0"
+    if pipeline != "ffmpeg" and not dmabuf_enabled:
+        print(f"[advanced] PINDI_DMABUF=0 overrides PINDI_HX_PIPELINE={pipeline}; using NV12 copy", flush=True)
+    if dmabuf_enabled and pipeline in ("auto", "direct"):
+        if supports_direct_v4l2_drm():
             try:
                 sys.exit(play(source, mode="v4l2_dmabuf"))
             except (OSError, RuntimeError) as error:
-                if pipeline_pref == "direct":
+                if pipeline == "direct":
                     raise
                 print(f"[advanced] direct V4L2/DRM failed: {error}; trying FFmpeg DMA-BUF", flush=True)
-        if dmabuf_enabled and (TOOLS / "libpindi-advanced-hx-dmabuf.so").is_file():
-            try:
-                sys.exit(play(source, mode="dmabuf"))
-            except (OSError, RuntimeError) as error:
-                print(f"[advanced] DMA-BUF failed: {error}; using NV12 copy", flush=True)
-        sys.exit(play(source, mode="nv12_copy"))
+        elif pipeline == "direct":
+            raise RuntimeError("PINDI_HX_PIPELINE=direct, but direct V4L2/DRM output is not available")
+        else:
+            print("[advanced] direct V4L2/DRM unavailable; trying FFmpeg DMA-BUF", flush=True)
+    if dmabuf_enabled and (TOOLS / "libpindi-advanced-hx-dmabuf.so").is_file():
+        try:
+            sys.exit(play(source, mode="dmabuf"))
+        except (OSError, RuntimeError) as error:
+            print(f"[advanced] DMA-BUF failed: {error}; using NV12 copy", flush=True)
+    sys.exit(play(source, mode="nv12_copy"))
+
+
+def main():
+    enable_performance_governor()
+    source = sys.argv[1]
+    hx_pipeline = read_choice("PINDI_HX_PIPELINE", HX_PIPELINES, "ffmpeg")
+    full_ndi_player = read_choice("PINDI_FULL_NDI_PLAYER", FULL_NDI_PLAYERS, "standard")
+    speedhq_threads = read_choice("PINDI_SPEEDHQ_THREADS", SPEEDHQ_THREADS, "slice")
+    paths = f"hx_pipeline={hx_pipeline} full_ndi_player={full_ndi_player}"
+    if full_ndi_player == "speedhq":
+        paths += f" speedhq_threads={speedhq_threads}"
+    elif os.environ.get("PINDI_SPEEDHQ_THREADS"):
+        paths += " (PINDI_SPEEDHQ_THREADS is ignored without PINDI_FULL_NDI_PLAYER=speedhq)"
+    print(f"[advanced] playback paths: {paths}", flush=True)
+    try:
+        play_hx(source, hx_pipeline)
     except FullNdiSource as error:
         print(f"[advanced] {error}", flush=True)
-        play_full_ndi(sys.argv[1])
+        play_full_ndi(source, full_ndi_player, speedhq_threads)
     except LowBandwidthFallback as error:
         if isinstance(error, SuspectedLicenseExpiry):
             print(f"[advanced] {error}", flush=True)
         print(f"[advanced] falling back to HX Low: {error}", file=sys.stderr, flush=True)
-        player = "/usr/local/bin/pindi"
-        os.execve(player, [player, "--diag", "--performance", sys.argv[1]], dict(os.environ, PINDI_BANDWIDTH="low"))
+        exec_standard_player(["--diag", "--performance", source], "low")
     except UnsupportedOutput as error:
         print(f"[advanced] {error}; using standard HX High", file=sys.stderr, flush=True)
-        player = "/usr/local/bin/pindi"
-        legacy_env = dict(os.environ, PINDI_BANDWIDTH="high")
-        os.execve(player, [player, "--diag", "--hwdec", "--play", sys.argv[1]], legacy_env)
+        exec_standard_player(["--diag", "--hwdec", "--play", source], "high")
     except (OSError, RuntimeError) as error:
         print(f"[advanced] {error}", file=sys.stderr, flush=True)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,10 @@ separate HDMI thread keeps the scanned-out frame alive until the next plane
 commit completes. By default the ready queue holds one frame and a newer decoded
 frame replaces it. Before decoding, the player drains the SDK queue and decodes
 only the newest frame. The Quality service starts it as `pindi-advanced-speedhq`
-for Full NDI sources when `--check` succeeds.
+for Full NDI sources only when `PINDI_FULL_NDI_PLAYER=speedhq` is set and
+`--check` succeeds (see "Optional playback paths" in the main README);
+otherwise the standard player plays them. `PINDI_SPEEDHQ_THREADS=slice|frame`
+selects the threading mode the service passes to the player.
 
 Build on an ARM64 Pi with the authorized Standard and Advanced NDI SDK
 headers and libraries, libdrm, libavcodec and libavutil development packages:
@@ -68,4 +71,18 @@ To compare `slice` and `frame`, run each for a few minutes and compare
 On a Pi 3B, the earlier three-frame queue with frame threading gave 29.83
 HDMI fps over 63 seconds at about 263 Mbit/s, with no SDK video drops and no
 replaced ready frames. These results are for a synthetic high-detail test
-clip. The single-frame default and slice threading still need to be measured.
+clip.
+
+A Full NDI 1080p29.97 source on a Pi 3B (commit `73cdb8d`) gave:
+
+| Threading | HDMI fps | Local p95 age | Lost frames |
+|---|---:|---:|---:|
+| `slice` (default) | 25.99 | 58 ms | 123 (13.5 %) |
+| `frame`, run 1 | 29.04 | 159 ms | 41 (4.5 %) |
+| `frame`, run 2 | 27.76 | 166 ms | 69 (7.5 %) |
+
+`frame` ran with four decoder threads and showed more frames with fewer losses,
+but its local age was about 100 ms higher, matching the three extra frames of
+delay. Before the `AV_CODEC_FLAG_LOW_DELAY` fix, `frame` silently ran on one
+thread and reached 10.38 fps. Both modes still lose frames on this source, so
+`frame` is the throughput choice and `slice` stays the low-latency default.

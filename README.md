@@ -63,8 +63,17 @@ Quality falls back to the standard player. Transient errors are handled by the
 existing service restart policy. The Advanced SDK runtime is obtained separately
 from its vendor.
 
-The Quality service prefers the in-process V4L2 M2M + DRM Atomic pipeline (`pindi-advanced-hx-receive --drm`, `output=v4l2_dmabuf`) when supported by the locally built receiver (`--check-drm`). This path feeds compressed H.264 Annex-B access units directly into `/dev/video10` (`bcm2835-codec`), exports `V4L2_PIX_FMT_NV12` capture buffers as DMA-BUFs into `vc4` DRM with `OUT_FENCE_PTR` scanout synchronization, and skips the `ffmpeg` subprocess, pipe and `LD_PRELOAD` wrapper. If direct V4L2/DRM is unavailable or fails to open, the supervisor falls back to the FFmpeg DMA-BUF module (`output=dmabuf`) and then NV12 copy (`output=nv12_copy`). Set `PINDI_HX_PIPELINE=auto|direct|ffmpeg` to override pipeline selection, or `PINDI_DMABUF=0` to select the copy pipeline explicitly.
-After direct playback starts, a video or HDMI stall triggers a short HX Low
+By default the Quality service plays HX through the FFmpeg DMA-BUF module
+(`output=dmabuf`) and falls back to NV12 copy (`output=nv12_copy`). An
+in-process V4L2 M2M + DRM Atomic pipeline (`pindi-advanced-hx-receive --drm`,
+`output=v4l2_dmabuf`) is available as an opt-in, see
+[Optional playback paths](#optional-playback-paths). It feeds compressed H.264
+Annex-B access units directly into `/dev/video10` (`bcm2835-codec`), exports
+`V4L2_PIX_FMT_NV12` capture buffers as DMA-BUFs into `vc4` DRM with
+`OUT_FENCE_PTR` scanout synchronization, and skips the `ffmpeg` subprocess, pipe
+and `LD_PRELOAD` wrapper. `PINDI_DMABUF=0` selects the copy pipeline explicitly
+and takes precedence over `PINDI_HX_PIPELINE`.
+After DMA-BUF playback starts, a video or HDMI stall triggers a short HX Low
 probe without opening HDMI. If the probe receives video, one replacement
 Advanced receiver is prepared while the current output still owns HDMI. The
 supervisor hands HDMI to the replacement DMA-BUF pipeline once a keyframe is
@@ -87,18 +96,55 @@ The Quality service selects the player by source format:
 | Source | Player |
 |---|---|
 | H.264 (HX), progressive 1080p | Advanced HX pipeline (DMA-BUF or NV12 copy) |
-| SpeedHQ (Full NDI) | `pindi-advanced-speedhq` if `--check` succeeds, otherwise the standard player |
+| SpeedHQ (Full NDI) | standard player (`--hwdec --play`); `pindi-advanced-speedhq` only if enabled and `--check` succeeds |
 | Other formats or interlaced | standard player (`--hwdec --play`) |
 
-The direct SpeedHQ player needs a SpeedHQ decoder with slice threads, which
-FFmpeg provides from version 7.1 (Trixie). With FFmpeg 5.1 (Bookworm) the
-check fails and Full NDI uses the standard player. `install.sh --advanced-sdk`
-builds the player when libdrm and libavcodec development files are available.
-See [experiments/speedhq/README.md](experiments/speedhq/README.md) for its
-settings. `PINDI_SPEEDHQ_THREADS` (`slice` by default, or `frame`) selects the
-threading mode used by the service. `frame` decodes several frames in parallel
+The direct SpeedHQ player is opt-in (`PINDI_FULL_NDI_PLAYER=speedhq`, see
+[Optional playback paths](#optional-playback-paths)). It needs a SpeedHQ
+decoder with slice threads, which FFmpeg provides from version 7.1 (Trixie).
+With FFmpeg 5.1 (Bookworm) the check fails and Full NDI uses the standard
+player. `install.sh --advanced-sdk` builds the player when libdrm and
+libavcodec development files are available. See
+[experiments/speedhq/README.md](experiments/speedhq/README.md) for its settings
+and Pi 3B measurements. `PINDI_SPEEDHQ_THREADS` (`slice` by default, or
+`frame`) selects the threading mode. `frame` decodes several frames in parallel
 for more throughput but delays every picture by three frames; compare the modes
 with `display_fps`, `age_p50_ms` and `lost_pct` in the `fps=` line.
+
+### Optional playback paths
+
+By default the Quality service keeps the established playback paths: the FFmpeg
+DMA-BUF module (or NV12 copy) for HX and the standard player for Full NDI. Two
+newer paths are opt-in and selected with environment variables of the service:
+
+| Variable | Values | Effect |
+|---|---|---|
+| `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
+| `PINDI_FULL_NDI_PLAYER` | `standard` (default), `speedhq` | `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
+| `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
+
+Unknown values are ignored with a warning in the journal, and the service logs
+the active selection at start (`[advanced] playback paths: ...`). Set the
+variables with a systemd drop-in:
+
+```sh
+sudo systemctl edit pindi-player.service
+```
+
+```ini
+[Service]
+Environment=PINDI_FULL_NDI_PLAYER=speedhq
+Environment=PINDI_SPEEDHQ_THREADS=frame
+```
+
+`systemctl edit` reloads systemd; apply the change with
+`sudo systemctl restart pindi-player.service`. To return to the defaults, remove
+`/etc/systemd/system/pindi-player.service.d/override.conf`, run
+`sudo systemctl daemon-reload` and restart the service.
+
+While the Quality service runs, it sets the CPU governor to `performance`
+(`PINDI_CPU_GOVERNOR=0` disables this) and restores the previous governor when
+it exits or hands over to the standard player.
 
 ### Latency metrics
 
