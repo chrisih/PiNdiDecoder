@@ -162,11 +162,15 @@ struct Output {
         }
         slot.owner->cv.notify_all();
     }
-    void recycleFrameLocked(AVFrame* frame) {
+    // Must not be called with `mutex` held: dropping the last buffer reference runs Output::release(), which locks it.
+    void recycleFrame(AVFrame* frame) {
         if(!frame) return;
         av_frame_unref(frame);
-        if(freeFrames.size()<8) freeFrames.push_back(frame);
-        else av_frame_free(&frame);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(freeFrames.size()<8) { freeFrames.push_back(frame); return; }
+        }
+        av_frame_free(&frame);
     }
     void start() {
         hdmi=std::thread([this] {
@@ -188,11 +192,9 @@ struct Output {
                         while(slot<slotCount && display->planarBase(slot)!=frame->data[0]) ++slot;
                         if(slot==slotCount) throw std::runtime_error("decoder bypassed DRM buffers");
                         display->presentPlanar(slot);
-                        if(scanning) {
-                            std::lock_guard<std::mutex> lock(mutex);
-                            recycleFrameLocked(scanning);
-                        }
+                        recycleFrame(scanning);
                         scanning=frame;
+                        frame=nullptr;
                     } else {
                         uploadSlot=(uploadSlot+1)%static_cast<unsigned>(slotCount);
                         const auto copyBegin=Clock::now();
@@ -201,10 +203,7 @@ struct Output {
                                             static_cast<uint32_t>(frame->height));
                         const auto copyDone=Clock::now();
                         copyTime.add(millis(copyDone-copyBegin));
-                        {
-                            std::lock_guard<std::mutex> lock(mutex);
-                            recycleFrameLocked(frame);
-                        }
+                        recycleFrame(frame);
                         frame=nullptr;
                         display->presentPlanar(uploadSlot);
                     }
@@ -213,7 +212,10 @@ struct Output {
                     ++shown;
                 } catch(const std::exception& e) {
                     std::cerr<<e.what()<<'\n';
-                    failed=true;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        failed=true;
+                    }
                     cv.notify_all();
                     av_frame_free(&frame);
                     break;
@@ -245,12 +247,7 @@ struct Output {
             }
             if(pending.size()>peakQueue) peakQueue=static_cast<unsigned>(pending.size());
         }
-        if(dropped) {
-            av_frame_unref(dropped);
-            std::lock_guard<std::mutex> lock(mutex);
-            if(freeFrames.size()<8) freeFrames.push_back(dropped);
-            else av_frame_free(&dropped);
-        }
+        recycleFrame(dropped);
         cv.notify_all();
         return true;
     }

@@ -412,6 +412,44 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
         stop_children(children)
 
 
+# The player gives up on its own after about 20 s without video, and prints stats every second once it runs.
+FULL_NDI_START_SILENCE_S = 40
+FULL_NDI_RUN_SILENCE_S = 10
+
+
+def forward_player_output(child, start_silence=FULL_NDI_START_SILENCE_S, run_silence=FULL_NDI_RUN_SILENCE_S):
+    """Relay the player's output; stop it when it falls silent (hung player ignores SIGTERM).
+
+    Returns (exit status, whether the watchdog had to stop the player).
+    """
+    state = {"last": time.monotonic(), "running": False, "hung": False}
+
+    def watchdog():
+        while child.poll() is None:
+            time.sleep(0.25)
+            limit = run_silence if state["running"] else start_silence
+            if time.monotonic() - state["last"] > limit:
+                state["hung"] = True
+                print(f"[advanced] SpeedHQ player silent for {limit:g} s; stopping it", flush=True)
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                return
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    # The web UI reads metrics from the service's main PID, so forward them.
+    with child.stdout:
+        for line in child.stdout:
+            state["last"] = time.monotonic()
+            text = line.decode(errors="replace").rstrip()
+            if text.startswith(("fps=", "decoder requested=")):
+                state["running"] = True
+            print(text, flush=True)
+    return child.wait(), state["hung"]
+
+
 def play_full_ndi(source):
     """Run the direct SpeedHQ player; fall back to the standard player if it cannot be used."""
     player = BUNDLE / "pindi-advanced-speedhq"
@@ -429,11 +467,9 @@ def play_full_ndi(source):
                 child = subprocess.Popen([player, threads, source], env=env, stdout=subprocess.PIPE)
                 signal.signal(signal.SIGTERM, lambda *_: child.terminate())
                 signal.signal(signal.SIGINT, lambda *_: child.terminate())
-                # The web UI reads metrics from the service's main PID, so forward them.
-                with child.stdout:
-                    for line in child.stdout:
-                        print(line.decode(errors="replace").rstrip(), flush=True)
-                status = child.wait()
+                status, hung = forward_player_output(child)
+                if hung:
+                    sys.exit(1)  # systemd restarts the service and reconnects
                 if status != 3:
                     sys.exit(status)
                 print("[advanced] SpeedHQ player rejected the source format", flush=True)
