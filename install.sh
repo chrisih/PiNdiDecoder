@@ -228,7 +228,7 @@ if ((wired)); then
   fi
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
-# Install web controller as an optional manually started service.
+# Install the network controller and publish its API via DNS-SD.
 install_atomic 755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui
 sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
 [Unit]
@@ -261,9 +261,21 @@ sudo install -d /etc/sysctl.d
 printf "net.core.rmem_max=8388608\nnet.core.rmem_default=2097152\n" | sudo tee /etc/sysctl.d/90-pindi-network.conf >/dev/null
 sudo sysctl -q -p /etc/sysctl.d/90-pindi-network.conf || true
 sudo systemctl daemon-reload
-if sudo systemctl is-active --quiet pindi-webui; then
-  sudo systemctl restart pindi-webui
-fi
+sudo systemctl enable pindi-webui
+sudo systemctl restart pindi-webui
+cat > "$tmp/pindi-control.service" <<'XML'
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">PiNdiDecoder on %h</name>
+  <service>
+    <type>_pindi-ctrl._tcp</type>
+    <port>8080</port>
+    <txt-record>path=/api/v1</txt-record>
+  </service>
+</service-group>
+XML
+install_atomic 644 "$tmp/pindi-control.service" /etc/avahi/services/pindi-control.service
 if ((was_running)); then
   sudo systemctl start pindi-player
   was_running=0

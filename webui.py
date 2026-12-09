@@ -395,11 +395,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         if not self.authorized(): return
-        if self.path=="/status":
-            try: self.reply(200,json.dumps(live_status()),"application/json")
+        if self.path in ("/status", "/api/v1/status"):
+            try:
+                status = live_status()
+                with lock:
+                    status["selection"] = state.copy()
+                self.reply(200,json.dumps(status),"application/json")
             except (OSError,subprocess.SubprocessError): self.reply(503,"{}","application/json")
             return
-        if self.path=="/sources":
+        if self.path in ("/sources", "/api/v1/sources"):
             try:
                 self.reply(200,json.dumps(discover_sources()),"application/json")
             except (subprocess.SubprocessError,OSError):
@@ -445,9 +449,49 @@ function plot(id,raw,unit,minScale){
 }
 function charts(a,m){plot("temperature",a.temperature,"°C",85);plot("cpu",m.cpu_pct,"%",100);plot("fps",m.display_fps,"fps",30)}
 async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");d.replaceChildren();for(let x of a){let o=document.createElement("option");o.value=x;d.append(o)}if(a.length===1&&!document.getElementById("source").value)document.getElementById("source").value=a[0];s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlgeschlagen"}}scan()</script></html>''')
+    def api_command(self):
+        def respond(code, payload):
+            self.reply(code, json.dumps(payload), "application/json")
+        if self.path not in ("/api/v1/source", "/api/v1/reboot"):
+            respond(404, {"error": "Unknown endpoint"})
+            return
+        if self.headers.get("Origin") is not None:
+            respond(403, {"error": "Browser-origin commands are disabled"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            respond(415, {"error": "Expected application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("Expected a JSON body of up to 8192 bytes")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/v1/reboot":
+                if body != {}:
+                    raise ValueError("Expected an empty JSON object")
+                ctl("--no-block", "reboot")
+                respond(202, {"reboot": "requested"})
+                return
+            if not isinstance(body, dict) or set(body) != {"source"}:
+                raise ValueError("Expected a source name")
+            source = body["source"]
+            if not isinstance(source, str) or not source.strip() or len(source) > 512 or any(ord(c)<32 for c in source):
+                raise ValueError("Invalid source name")
+            with lock:
+                start_player(source, state["profile"])
+                selected = state.copy()
+            respond(200, selected)
+        except (ValueError, RecursionError) as error:
+            respond(400, {"error": str(error)})
+        except (OSError, subprocess.SubprocessError):
+            respond(503, {"error": "Player control unavailable"})
+
     def do_POST(self):
         global token,csrf
         if not self.authorized(): return
+        if self.path.startswith("/api/"):
+            self.api_command()
+            return
         try:
             n=int(self.headers.get("Content-Length","0"))
             if self.path not in ("/","/password") or not 0<n<=8192: raise ValueError()

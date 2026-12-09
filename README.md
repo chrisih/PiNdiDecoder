@@ -246,3 +246,27 @@ Use SSH or switch to another virtual console for maintenance. This setting
 does not control Raspberry Pi firmware output or install a boot animation.
 To restore the saved boot settings, run
 `sudo python3 quiet-hdmi-boot.py disable` and reboot.
+
+### Remote control on the local network
+
+The installer enables the web controller at boot and advertises the player via
+mDNS/DNS-SD as `_pindi-ctrl._tcp.local.`. On Linux, run
+`avahi-browse -rt _pindi-ctrl._tcp` to resolve each instance's host and port.
+Use that address for the API. The web login also authenticates API requests.
+HTTP Basic credentials travel over unencrypted HTTP, so use a trusted LAN and
+change the shared initial password before enabling access for other users.
+
+Example shell commands (curl prompts for the current admin password):
+
+```sh
+api=http://ndiplayer.local:8080/api/v1
+curl -u admin "$api/sources"
+curl -u admin "$api/status"
+curl -u admin -H 'Content-Type: application/json' -d '{"source":"LAPTOP (Screen Capture)"}' "$api/source"
+curl -u admin -H 'Content-Type: application/json' -d '{}' "$api/reboot"
+```
+
+Use the exact source name returned by the first call. Selecting it saves the
+selection and starts playback using the current profile and existing boot
+preference. A successful response confirms the service restart. Check status
+for received frames. Reboot returns HTTP 202 when systemd accepts the request.
