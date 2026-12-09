@@ -63,17 +63,13 @@ Quality falls back to the standard player. Transient errors are handled by the
 existing service restart policy. The Advanced SDK runtime is obtained separately
 from its vendor.
 
-The Quality service starts with DMA-BUF if the module is installed. It loads the
-module only in its FFmpeg subprocess. The module imports the decoder capture
-buffers into DRM and returns them to V4L2 after a later buffer is scanned out.
-If direct output fails to start, the supervisor can still try NV12 copy.
+The Quality service prefers the in-process V4L2 M2M + DRM Atomic pipeline (`pindi-advanced-hx-receive --drm`, `output=v4l2_dmabuf`) when supported by the locally built receiver (`--check-drm`). This path feeds compressed H.264 Annex-B access units directly into `/dev/video10` (`bcm2835-codec`), exports `V4L2_PIX_FMT_NV12` capture buffers as DMA-BUFs into `vc4` DRM with `OUT_FENCE_PTR` scanout synchronization, and skips the `ffmpeg` subprocess, pipe and `LD_PRELOAD` wrapper. If direct V4L2/DRM is unavailable or fails to open, the supervisor falls back to the FFmpeg DMA-BUF module (`output=dmabuf`) and then NV12 copy (`output=nv12_copy`). Set `PINDI_HX_PIPELINE=auto|direct|ffmpeg` to override pipeline selection, or `PINDI_DMABUF=0` to select the copy pipeline explicitly.
 After direct playback starts, a video or HDMI stall triggers a short HX Low
 probe without opening HDMI. If the probe receives video, one replacement
 Advanced receiver is prepared while the current output still owns HDMI. The
 supervisor hands HDMI to the replacement DMA-BUF pipeline once a keyframe is
 ready. If recovery fails or the replacement stalls, it falls back to HX Low.
-Set `PINDI_DMABUF=0` in the service environment to select the copy pipeline
-explicitly. The standard build and HX Low have no dependency on the module.
+The standard build and HX Low have no dependency on the module.
 
 On KMS devices that expose an out-fence, the DMA-BUF module waits for the current
 scanout confirmation and uses source delivery for pacing. On devices without
@@ -107,8 +103,10 @@ threading mode used by the service.
 All players print `age_p50_ms`, `age_p95_ms` and `age_max_ms` (or a subset) in
 their `fps=` lines, and the web UI shows the local latency. *Local* means from
 the SDK hand-over to the completed HDMI update; network and sender latency are
-not included. The standard player and the SpeedHQ player measure each frame.
-The HX pipeline cannot follow a frame through FFmpeg and reports an estimate
+not included. The standard player, the SpeedHQ player and the in-process HX
+`v4l2_dmabuf` pipeline (`age_kind=measured`) measure each frame directly via V4L2
+timestamp propagation and KMS out-fence completion. The fallback FFmpeg HX
+pipeline cannot follow a frame through FFmpeg and reports an estimate
 (`age_kind=estimate`): queue age plus frames between pipe and display.
 `max_frame_interval_ms` and `max_present_ms` are maxima of the last interval.
 For end-to-end values, film a running clock on the sender screen and the HDMI

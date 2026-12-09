@@ -33,6 +33,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 [Service]
 Type=simple
+Nice=-10
 ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui --player-service
 Restart=always
 RestartSec=5

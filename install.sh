@@ -130,11 +130,20 @@ if [[ -n $advanced_sdk ]]; then
   stage="$tmp/advanced-runtime"
   mkdir "$stage"
   install -m644 "$adv_lib" "$stage/libndi_advanced.so.6"
-  g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread -isystem "$(dirname "$header")" "$source" \
-    "$stage/libndi_advanced.so.6" -Wl,-rpath,'$ORIGIN' -o "$stage/pindi-advanced-hx-receive"
+  if [[ -f $tmp/player/advanced-speedhq/direct_player.hpp ]]; then
+    hx_includes=(-I "$tmp/player/advanced-speedhq")
+  else
+    hx_includes=(-I "$script_dir/src" -I "$script_dir/experiments/advanced-hx")
+  fi
+  hx_drm_flags=$(pkg-config --cflags --libs libdrm)
+  g++ -std=c++17 -O3 -DNDEBUG -mcpu=cortex-a53 -pthread "${hx_includes[@]}" \
+    -isystem "$(dirname "$header")" "$source" \
+    "$stage/libndi_advanced.so.6" $hx_drm_flags -Wl,-rpath,'$ORIGIN' \
+    -o "$stage/pindi-advanced-hx-receive"
   deps=$(ldd "$stage/pindi-advanced-hx-receive")
   grep -Fq "$stage/libndi_advanced.so.6" <<< "$deps"
   if grep -q 'not found' <<< "$deps"; then echo "$deps"; exit 1; fi
+  LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-hx-receive" --check-drm
   # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
   speedhq_dir="$tmp/player/advanced-speedhq"
   if [[ ! -f $speedhq_dir/pipeline.cpp ]]; then speedhq_dir=""; fi
@@ -144,7 +153,7 @@ if [[ -n $advanced_sdk ]]; then
     speedhq_source="$script_dir/experiments/speedhq/pipeline.cpp"; speedhq_include="$script_dir/src"
   fi
   if [[ -f $speedhq_source ]] && speedhq_flags=$(pkg-config --cflags --libs libdrm libavcodec libavutil) &&
-     g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread -I "$speedhq_include" -isystem "$(dirname "$header")" \
+     g++ -std=c++17 -O3 -DNDEBUG -mcpu=cortex-a53 -pthread -I "$speedhq_include" -isystem "$(dirname "$header")" \
        "$speedhq_source" "$stage/libndi_advanced.so.6" $speedhq_flags -Wl,-rpath,'$ORIGIN' \
        -o "$stage/pindi-advanced-speedhq"; then
     LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-speedhq" --check ||
@@ -235,6 +244,9 @@ if ((hw_watchdog)); then
     echo "Hardware watchdog configuration takes effect after reboot."
   fi
 fi
+sudo install -d /etc/sysctl.d
+printf "net.core.rmem_max=8388608\nnet.core.rmem_default=2097152\n" | sudo tee /etc/sysctl.d/90-pindi-network.conf >/dev/null
+sudo sysctl -q -p /etc/sysctl.d/90-pindi-network.conf || true
 sudo systemctl daemon-reload
 if sudo systemctl is-active --quiet pindi-webui; then
   sudo systemctl restart pindi-webui

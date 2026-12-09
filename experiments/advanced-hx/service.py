@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Supervise the optional Advanced H.264 / NV12 player on the Pi."""
+import atexit
 import os
 from pathlib import Path
 import queue
@@ -13,6 +14,63 @@ import time
 TOOLS = Path(__file__).resolve().parent
 BUNDLE = Path(os.environ.get("PINDI_ADVANCED_RUNTIME", str(TOOLS)))
 STREAM = re.compile(r"first stream=1920x1080 nominal=(\d+)/(\d+)$")
+SAVED_GOVERNORS = []
+
+
+def enable_performance_governor():
+    if os.environ.get("PINDI_CPU_GOVERNOR") == "0":
+        return
+    for gov_path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor")):
+        try:
+            avail_path = gov_path.with_name("scaling_available_governors")
+            if avail_path.is_file() and "performance" not in avail_path.read_text().split():
+                continue
+            current = gov_path.read_text().strip()
+            if current and current != "performance":
+                gov_path.write_text("performance\n")
+                SAVED_GOVERNORS.append((gov_path, current))
+        except OSError:
+            pass
+
+
+def restore_governors():
+    for gov_path, previous in SAVED_GOVERNORS:
+        try:
+            gov_path.write_text(previous + "\n")
+        except OSError:
+            pass
+    SAVED_GOVERNORS.clear()
+
+
+atexit.register(restore_governors)
+
+
+def proc_cpu_seconds(pids):
+    clk_tck = os.sysconf("SC_CLK_TCK")
+    total_ticks = 0
+    for pid in pids:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            rparen = stat.rfind(")")
+            if rparen > 0:
+                fields = stat[rparen + 2:].split()
+                total_ticks += int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            pass
+    return total_ticks / clk_tck if clk_tck > 0 else 0.0
+
+
+def supports_direct_v4l2_drm():
+    receiver = BUNDLE / "pindi-advanced-hx-receive"
+    if not os.access(receiver, os.X_OK):
+        return False
+    env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE))
+    try:
+        probe = subprocess.run([receiver, "--check-drm"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def pump_lines(stream, handle):
@@ -92,7 +150,10 @@ def probe_low(source, stop):
         stop_children([probe])
 
 
-def play(source, direct=False, *, stop=None, handoff=None):
+def play(source, direct=False, *, mode=None, stop=None, handoff=None):
+    if mode is None:
+        mode = "dmabuf" if direct else "nv12_copy"
+    is_dmabuf = mode in ("v4l2_dmabuf", "dmabuf")
     if stop is None:
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -107,13 +168,34 @@ def play(source, direct=False, *, stop=None, handoff=None):
                "max_frame_interval_ns": 0, "max_present_ns": 0, "flushes": 0, "resync_dropped": 0}
     age_lock = threading.Lock()
     age_samples = []
+    measured_ages = []
     frame_period_ms = 1000 / 30
+
+    def frame_status(line):
+        parts = line.split(",")
+        if len(parts) >= 3 and parts[0].isdecimal():
+            metrics["frames"] = int(parts[0])
+            metrics["max_frame_interval_ns"] = max(metrics["max_frame_interval_ns"], int(parts[1]))
+            metrics["max_present_ns"] = max(metrics["max_present_ns"], int(parts[2]))
+            if len(parts) >= 4:
+                try:
+                    age_us = int(parts[3])
+                    if age_us >= 0:
+                        with age_lock:
+                            measured_ages.append(age_us / 1000.0)
+                except ValueError:
+                    pass
 
     def receiver_status(line):
         nonlocal receiver_sample
         match = STREAM.fullmatch(line)
         if match:
-            ready.put_nowait(match.groups())
+            try:
+                ready.put_nowait(match.groups())
+            except queue.Full:
+                pass
+        elif line.startswith("DMABUF,"):
+            frame_status(line.removeprefix("DMABUF,"))
         elif line.startswith("receiver_event "):
             fields = dict(item.split("=", 1) for item in line.split()[1:] if "=" in item)
             if fields.get("license_suspected") == "1":
@@ -131,7 +213,9 @@ def play(source, direct=False, *, stop=None, handoff=None):
                 with age_lock:
                     age_samples.append(stats.get("queue_age_ms", 0) + in_flight * frame_period_ms)
         else:
-            if line.startswith("source_format "):
+            if line.startswith(("No compatible active HDMI", "An active 1920x1080", "V4L2 H.264 crop")):
+                unsupported.set()
+            elif line.startswith("source_format "):
                 fields = dict(item.split("=", 1) for item in line.split()[1:] if "=" in item)
                 if fields.get("fourcc", "").upper().startswith("SHQ"):
                     full_ndi.set()
@@ -145,17 +229,12 @@ def play(source, direct=False, *, stop=None, handoff=None):
                     unsupported.set()
             print("[advanced receiver]", line, flush=True)
 
-    def frame_status(line):
-        frame, interval, present = line.split(",")
-        if frame.isdecimal():
-            metrics["frames"] = int(frame)
-            metrics["max_frame_interval_ns"] = max(metrics["max_frame_interval_ns"], int(interval))
-            metrics["max_present_ns"] = max(metrics["max_present_ns"], int(present))
-
     def direct_status(line):
         if line.startswith("DMABUF,"):
             frame_status(line.removeprefix("DMABUF,"))
         else:
+            if line.startswith(("No compatible active HDMI", "An active 1920x1080")):
+                unsupported.set()
             print("[advanced dmabuf]", line, flush=True)
 
     def renderer_status(line):
@@ -173,8 +252,16 @@ def play(source, direct=False, *, stop=None, handoff=None):
     env["PINDI_HX_SERVICE"] = "1"
     try:
         receiver_started = time.monotonic()
-        receiver = launch([BUNDLE / "pindi-advanced-hx-receive", source, "0"],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        if mode == "v4l2_dmabuf":
+            recv_env = dict(env)
+            if handoff is not None:
+                recv_env["PINDI_HX_WAIT_GO"] = "1"
+            receiver = launch([BUNDLE / "pindi-advanced-hx-receive", "--drm", source],
+                              stdin=subprocess.PIPE if handoff is not None else subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=recv_env)
+        else:
+            receiver = launch([BUNDLE / "pindi-advanced-hx-receive", source, "0"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         receiver_thread = pump(receiver.stderr, receiver_status)
         deadline = time.monotonic() + 22
         while not stop.is_set() and receiver.poll() is None and time.monotonic() < deadline:
@@ -199,44 +286,50 @@ def play(source, direct=False, *, stop=None, handoff=None):
         if handoff is not None:
             print("[advanced] replacement receiver ready; releasing old DMA-BUF output", flush=True)
             handoff()
+            if receiver.stdin is not None:
+                receiver.stdin.close()
         rate = f"{numerator}/{denominator}"
-        decode_args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
-                       "-probesize", "65536", "-analyzeduration", "1000000",
-                       "-r", rate, "-f", "h264", "-c:v", "h264_v4l2m2m",
-                       "-pixel_format", "nv12"]
-        if direct:
-            decode_args += ["-num_output_buffers", "8", "-num_capture_buffers", "12"]
-        decode_args += ["-i", "pipe:0", "-an"]
-        try:
-            if direct:
-                direct_env = dict(os.environ, LD_PRELOAD=str(TOOLS / "libpindi-advanced-hx-dmabuf.so"),
-                                  PINDI_DMABUF_RATE_NUM=numerator, PINDI_DMABUF_RATE_DEN=denominator)
-                renderer = launch(decode_args + ["-c:v", "wrapped_avframe", "-f", "null", "-"],
-                                  stdin=receiver.stdout, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, env=direct_env)
-                renderer_thread = pump(renderer.stderr, direct_status)
-            else:
-                decoder = launch(decode_args + ["-pix_fmt", "nv12", "-threads:v", "1",
-                                                "-f", "rawvideo", "-"],
-                                 stdin=receiver.stdout, stdout=subprocess.PIPE)
-        finally:
-            receiver.stdout.close()
-        if not direct:
+        if mode == "v4l2_dmabuf":
+            renderer = receiver
+            renderer_thread = receiver_thread
+        else:
+            decode_args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
+                           "-fpsprobesize", "0", "-analyzeduration", "0", "-probesize", "32768",
+                           "-flags", "low_delay", "-r", rate, "-f", "h264", "-c:v", "h264_v4l2m2m",
+                           "-pixel_format", "nv12", "-num_output_buffers", "4",
+                           "-num_capture_buffers", "8", "-i", "pipe:0", "-an"]
             try:
-                renderer = launch([TOOLS / "pindi-advanced-hx-render", "nv12", "0", "0",
-                                   numerator, denominator], stdin=decoder.stdout,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                if mode == "dmabuf":
+                    direct_env = dict(os.environ, LD_PRELOAD=str(TOOLS / "libpindi-advanced-hx-dmabuf.so"),
+                                      PINDI_DMABUF_RATE_NUM=numerator, PINDI_DMABUF_RATE_DEN=denominator)
+                    renderer = launch(decode_args + ["-c:v", "wrapped_avframe", "-f", "null", "-"],
+                                      stdin=receiver.stdout, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, env=direct_env)
+                    renderer_thread = pump(renderer.stderr, direct_status)
+                else:
+                    decoder = launch(decode_args + ["-pix_fmt", "nv12", "-threads:v", "1",
+                                                    "-f", "rawvideo", "-"],
+                                     stdin=receiver.stdout, stdout=subprocess.PIPE)
             finally:
-                decoder.stdout.close()
-            pump(renderer.stdout, frame_status)
-            renderer_thread = pump(renderer.stderr, renderer_status)
+                receiver.stdout.close()
+            if mode == "nv12_copy":
+                try:
+                    renderer = launch([TOOLS / "pindi-advanced-hx-render", "nv12", "0", "0",
+                                       numerator, denominator], stdin=decoder.stdout,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                finally:
+                    decoder.stdout.close()
+                pump(renderer.stdout, frame_status)
+                renderer_thread = pump(renderer.stderr, renderer_status)
 
-        output = "dmabuf" if direct else "nv12_copy"
+        output = mode
         print(f"[advanced] HX High 1920x1080 {rate}, output={output}", flush=True)
 
+        tracked_pids = [os.getpid()] + [c.pid for c in children]
+        last_cpu = proc_cpu_seconds(tracked_pids)
         last_time = last_frame_time = last_received_time = last_packet_time = time.monotonic()
         last_received = last_frames = observed_received = observed_packets = observed_frames = 0
-        while not stop.wait(0.1 if direct else 1):
+        while not stop.wait(0.1 if is_dmabuf else 1):
             now = time.monotonic()
             received, packets, connections, sample_time = receiver_sample
             frames = metrics["frames"]
@@ -253,9 +346,9 @@ def play(source, direct=False, *, stop=None, handoff=None):
             silence = received and connections > 0 and now - sample_time < 0.7 and now - last_received_time >= 1
             output_stall = frames and now - last_frame_time >= 1 and now - last_packet_time < 0.7
             suspected = license_suspected.is_set() or (
-                direct and silence and 1790 <= now - receiver_started <= 1835
+                is_dmabuf and silence and 1790 <= now - receiver_started <= 1835
             )
-            if direct and frames and (silence or output_stall or suspected):
+            if is_dmabuf and frames and (silence or output_stall or suspected):
                 reason = "video silence" if silence or suspected else "DMA-BUF output stalled while video arrives"
                 if suspected:
                     print("[advanced] evaluation expiry suspected; SDK license error not confirmed", flush=True)
@@ -268,7 +361,7 @@ def play(source, direct=False, *, stop=None, handoff=None):
                             return 0
                         raise RuntimeError("HX Low probe received no video")
                     print("[advanced] HX Low probe confirmed video", flush=True)
-                    return play(source, direct=True, stop=stop, handoff=lambda: stop_children(children))
+                    return play(source, mode=mode, stop=stop, handoff=lambda: stop_children(children))
                 except (OSError, RuntimeError, UnsupportedOutput) as error:
                     raise LowBandwidthFallback(f"DMA-BUF recovery failed: {error}") from error
             if suspected:
@@ -290,11 +383,23 @@ def play(source, direct=False, *, stop=None, handoff=None):
             elapsed = now - last_time
             if elapsed < 1:
                 continue
+            now_cpu = proc_cpu_seconds(tracked_pids)
+            cpu_pct = max(0.0, (now_cpu - last_cpu) * 100.0 / elapsed)
+            last_cpu = now_cpu
             with age_lock:
-                ages, age_samples[:] = list(age_samples), []
-            age = (f"age_p50_ms={percentile(ages, 0.5):.1f} age_p95_ms={percentile(ages, 0.95):.1f} "
-                   f"age_kind=estimate in_flight={metrics.get('in_flight', 0)} ") if ages else ""
+                m_ages, measured_ages[:] = list(measured_ages), []
+                e_ages, age_samples[:] = list(age_samples), []
+            in_flight_str = f"in_flight={metrics['in_flight']} " if "in_flight" in metrics else ""
+            if m_ages:
+                age = (f"age_p50_ms={percentile(m_ages, 0.5):.1f} age_p95_ms={percentile(m_ages, 0.95):.1f} "
+                       f"age_max_ms={max(m_ages):.1f} age_kind=measured {in_flight_str}")
+            elif e_ages:
+                age = (f"age_p50_ms={percentile(e_ages, 0.5):.1f} age_p95_ms={percentile(e_ages, 0.95):.1f} "
+                       f"age_kind=estimate {in_flight_str}")
+            else:
+                age = ""
             print(f"fps={(received-last_received)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
+                  f"cpu_pct={cpu_pct:.1f} "
                   f"sdk_video_drops={metrics['sdk_video_drops']} queue_video={metrics['queue_video']} "
                   f"received_frames={received} submitted_frames={packets} displayed_frames={frames} "
                   f"flushes={metrics['flushes']} resync_dropped={metrics['resync_dropped']} {age}"
@@ -342,16 +447,24 @@ def play_full_ndi(source):
 
 
 if __name__ == "__main__":
+    enable_performance_governor()
     try:
         source = sys.argv[1]
-        direct = ((TOOLS / "libpindi-advanced-hx-dmabuf.so").is_file()
-                  and os.environ.get("PINDI_DMABUF") != "0")
-        if direct:
+        dmabuf_enabled = os.environ.get("PINDI_DMABUF") != "0"
+        pipeline_pref = os.environ.get("PINDI_HX_PIPELINE", "auto").strip().lower()
+        if dmabuf_enabled and pipeline_pref in ("auto", "direct") and supports_direct_v4l2_drm():
             try:
-                sys.exit(play(source, direct=True))
+                sys.exit(play(source, mode="v4l2_dmabuf"))
+            except (OSError, RuntimeError) as error:
+                if pipeline_pref == "direct":
+                    raise
+                print(f"[advanced] direct V4L2/DRM failed: {error}; trying FFmpeg DMA-BUF", flush=True)
+        if dmabuf_enabled and (TOOLS / "libpindi-advanced-hx-dmabuf.so").is_file():
+            try:
+                sys.exit(play(source, mode="dmabuf"))
             except (OSError, RuntimeError) as error:
                 print(f"[advanced] DMA-BUF failed: {error}; using NV12 copy", flush=True)
-        sys.exit(play(source))
+        sys.exit(play(source, mode="nv12_copy"))
     except FullNdiSource as error:
         print(f"[advanced] {error}", flush=True)
         play_full_ndi(sys.argv[1])

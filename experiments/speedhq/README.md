@@ -1,12 +1,15 @@
 # Full NDI SpeedHQ playback
 
-This player decodes progressive 1920 × 1080 Full NDI SpeedHQ 4:2:2
-directly into vc4 DRM buffers. A separate HDMI thread keeps the scanned-out
-frame alive until the next plane commit completes. By default the ready queue
-holds one frame and a newer decoded frame replaces it. Before decoding, the
-player drains the SDK queue and decodes only the newest frame. The Quality
-service starts it as `pindi-advanced-speedhq` for Full NDI sources when
-`--check` succeeds.
+This player decodes progressive 1920 × 1080 Full NDI SpeedHQ 4:2:2 (`SHQ2`) and
+4:2:0 (`SHQ0`) into `vc4` planar `YUV422` / `YUV420` DRM buffers. By default
+(`PINDI_SPEEDHQ_DR1=1`) FFmpeg decodes directly into the DRM dumb buffers; setting
+`PINDI_SPEEDHQ_DR1=0` decodes into cached RAM first and uploads planes in 64-byte
+write-combining bursts so both memory paths can be compared on Cortex-A53. A
+separate HDMI thread keeps the scanned-out frame alive until the next plane
+commit completes. By default the ready queue holds one frame and a newer decoded
+frame replaces it. Before decoding, the player drains the SDK queue and decodes
+only the newest frame. The Quality service starts it as `pindi-advanced-speedhq`
+for Full NDI sources when `--check` succeeds.
 
 Build on an ARM64 Pi with the authorized Standard and Advanced NDI SDK
 headers and libraries, libdrm, libavcodec and libavutil development packages:
@@ -35,6 +38,7 @@ Settings:
 |---|---|
 | `PINDI_SPEEDHQ_READY` | Ready queue length 1–3 (default 1) |
 | `PINDI_SPEEDHQ_SINGLE_READY` | Forces a ready queue of 1 |
+| `PINDI_SPEEDHQ_DR1` | `1` (default) = direct DR1 into DRM buffers; `0` = cached RAM decode + 64B burst upload |
 | `PINDI_SPEEDHQ_DRAIN=0` | Decode every SDK frame instead of only the newest |
 | `PINDI_SPEEDHQ_ALLOW_SINGLE` | Let `--check` succeed without slice threads |
 | `PINDI_HDMI_REFRESH` | Preferred HDMI refresh rate (20–120) |

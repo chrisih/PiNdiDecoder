@@ -179,27 +179,6 @@ bool validDisplayFrame(const NDIlib_video_frame_v2_t& frame) {
         frame.xres%2==0 && frame.line_stride_in_bytes>=frame.xres*(isBgr(frame)?4:2);
 }
 
-void convertBgr(const NDIlib_video_frame_v2_t& frame,std::vector<uint8_t>& output) {
-    const int stride=frame.xres*2;
-    output.resize(static_cast<size_t>(stride)*frame.yres);
-    const bool hd=frame.yres>=720;
-    const int rY=hd?47:66,gY=hd?157:129,bY=hd?16:25;
-    const int rU=hd?-26:-38,gU=hd?-87:-74;
-    const int gV=hd?-102:-94,bV=hd?-10:-18;
-    const auto byte=[](int value){return static_cast<uint8_t>(std::clamp(value,0,255));};
-    for(int y=0;y<frame.yres;++y) {
-        const auto* src=frame.p_data+static_cast<size_t>(y)*frame.line_stride_in_bytes;
-        auto* dst=output.data()+static_cast<size_t>(y)*stride;
-        for(int x=0;x<frame.xres;x+=2,src+=8,dst+=4) {
-            const int b=src[0]+src[4],g=src[1]+src[5],r=src[2]+src[6];
-            dst[0]=byte((128*512+rU*r+gU*g+112*b+256)/512);
-            dst[2]=byte((128*512+112*r+gV*g+bV*b+256)/512);
-            dst[1]=byte(16+(rY*src[2]+gY*src[1]+bY*src[0]+128)/256);
-            dst[3]=byte(16+(rY*src[6]+gY*src[5]+bY*src[4]+128)/256);
-        }
-    }
-}
-
 // Own SDK frames until the display worker has finished reading their pixels.
 struct LatestFrame {
     NDIlib_recv_instance_t receiver=nullptr;
@@ -270,10 +249,10 @@ public:
                 display->resize(v.xres,v.yres);
                 try {
                     const auto showStart=Clock::now();
-                    const bool rgb=isBgr(v);
-                    if(rgb) convertBgr(v,converted);
-                    display->show(rgb?converted.data():v.p_data,rgb?v.xres*2:v.line_stride_in_bytes,
-                                  v.xres,v.yres,v.picture_aspect_ratio);
+                    if(isBgr(v))
+                        display->showBgr(v.p_data,v.line_stride_in_bytes,v.xres,v.yres,v.picture_aspect_ratio,converted);
+                    else
+                        display->show(v.p_data,v.line_stride_in_bytes,v.xres,v.yres,v.picture_aspect_ratio);
                     const auto shownAt=Clock::now();
                     age.add(std::chrono::duration<double,std::milli>(shownAt-frame.received).count());
                     showTime.add(std::chrono::duration<double,std::milli>(shownAt-showStart).count());

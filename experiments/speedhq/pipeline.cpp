@@ -5,9 +5,11 @@ extern "C" {
 #include <libavutil/buffer.h>
 }
 #include "display.hpp"
+#include "fast_copy.hpp"
 #include "latency_stats.hpp"
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <array>
@@ -21,6 +23,12 @@ using Clock=std::chrono::steady_clock;
 volatile std::sig_atomic_t running=1;
 static void stop(int) { running=0; }
 static constexpr int unsupportedExit=3;
+static constexpr unsigned makeFourcc(char a,char b,char c,char d) {
+    return unsigned(uint8_t(a)) | (unsigned(uint8_t(b))<<8) |
+           (unsigned(uint8_t(c))<<16) | (unsigned(uint8_t(d))<<24);
+}
+static constexpr unsigned fourccSHQ0=makeFourcc('S','H','Q','0');
+static constexpr unsigned fourccSHQ2=makeFourcc('S','H','Q','2');
 
 static int64_t micros(Clock::time_point time) {
     return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
@@ -42,15 +50,88 @@ static size_t readyLimit() {
     const long limit=value?std::strtol(value,nullptr,10):1;
     return limit>=1 && limit<=3 ? static_cast<size_t>(limit) : 1;
 }
+static bool enabled(const char* name) {
+    const char* value=std::getenv(name);
+    return value && std::strcmp(value,"0")!=0;
+}
+
+// Reusable 64B-aligned refcounted packet buffers filled with non-temporal stores.
+struct PacketPool {
+    struct Entry {
+        uint8_t* data=nullptr;
+        size_t capacity=0;
+        PacketPool* owner=nullptr;
+        bool inUse=false;
+    };
+    std::mutex mutex;
+    std::array<Entry,8> entries{};
+
+    PacketPool() {
+        for(auto& e:entries) e.owner=this;
+    }
+    ~PacketPool() {
+        for(auto& e:entries) std::free(e.data);
+    }
+    static void recycle(void* opaque,uint8_t*) {
+        auto* e=static_cast<Entry*>(opaque);
+        std::lock_guard<std::mutex> lock(e->owner->mutex);
+        e->inUse=false;
+    }
+    bool fill(AVPacket* pkt,const uint8_t* src,int size) {
+        if(size<=0) return false;
+        const size_t bytes=static_cast<size_t>(size);
+        const size_t needed=bytes+AV_INPUT_BUFFER_PADDING_SIZE+64;
+        Entry* chosen=nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(auto& e:entries) {
+                if(!e.inUse) { chosen=&e; chosen->inUse=true; break; }
+            }
+        }
+        if(!chosen) {
+            if(av_new_packet(pkt,size)!=0) return false;
+            fast_copy::copy_nt_64b(pkt->data,src,bytes);
+            return true;
+        }
+        if(chosen->capacity<needed) {
+            std::free(chosen->data);
+            chosen->data=nullptr;
+            const size_t allocBytes=std::max<size_t>(needed,2*1024*1024);
+            if(posix_memalign(reinterpret_cast<void**>(&chosen->data),64,allocBytes)!=0) {
+                chosen->capacity=0;
+                std::lock_guard<std::mutex> lock(mutex);
+                chosen->inUse=false;
+                return false;
+            }
+            chosen->capacity=allocBytes;
+        }
+        fast_copy::copy_nt_64b(chosen->data,src,bytes);
+        std::memset(chosen->data+bytes,0,AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt->buf=av_buffer_create(chosen->data,size+AV_INPUT_BUFFER_PADDING_SIZE,
+                                  PacketPool::recycle,chosen,AV_BUFFER_FLAG_READONLY);
+        if(!pkt->buf) {
+            std::lock_guard<std::mutex> lock(mutex);
+            chosen->inUse=false;
+            return false;
+        }
+        pkt->data=chosen->data;
+        pkt->size=size;
+        return true;
+    }
+};
 
 struct Output {
     struct Slot { Output* owner=nullptr; unsigned index=0; bool used=false; };
     static constexpr unsigned padded=1120;
     Display* display=nullptr;
+    AVPixelFormat expectedFormat=AV_PIX_FMT_YUV422P;
+    bool directRender=true;
+    size_t slotCount=8;
     std::array<Slot,8> slots{};
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<AVFrame*> pending;
+    std::deque<AVFrame*> freeFrames;
     // One ready frame keeps the newest decoded picture; older ones are replaced.
     const size_t queueLimit=readyLimit();
     std::atomic<unsigned> peakQueue{0};
@@ -58,7 +139,7 @@ struct Output {
     bool stopping=false;
     std::atomic<bool> failed{false};
     std::atomic<unsigned> shown{0},replaced{0},allocations{0};
-    LatencyStats age;
+    LatencyStats age,copyTime;
 
     Output() {
         for(unsigned i=0;i<slots.size();++i) slots[i]={this,i,false};
@@ -71,6 +152,7 @@ struct Output {
         cv.notify_all();
         if(hdmi.joinable()) hdmi.join();
         for(auto* frame:pending) av_frame_free(&frame);
+        for(auto* frame:freeFrames) av_frame_free(&frame);
     }
     static void release(void* opaque,uint8_t*) {
         auto& slot=*static_cast<Slot*>(opaque);
@@ -80,9 +162,16 @@ struct Output {
         }
         slot.owner->cv.notify_all();
     }
+    void recycleFrameLocked(AVFrame* frame) {
+        if(!frame) return;
+        av_frame_unref(frame);
+        if(freeFrames.size()<8) freeFrames.push_back(frame);
+        else av_frame_free(&frame);
+    }
     void start() {
         hdmi=std::thread([this] {
             AVFrame* scanning=nullptr;
+            unsigned uploadSlot=0;
             for(;;) {
                 AVFrame* frame=nullptr;
                 {
@@ -93,15 +182,35 @@ struct Output {
                     pending.pop_front();
                 }
                 try {
-                    unsigned slot=0;
-                    while(slot<slots.size() && display->planarBase(slot)!=frame->data[0]) ++slot;
-                    if(slot==slots.size()) throw std::runtime_error("decoder bypassed DRM buffers");
-                    display->presentPlanar(slot);
-                    if(frame->pts!=AV_NOPTS_VALUE)
-                        age.add((micros(Clock::now())-frame->pts)/1000.0);
+                    const int64_t pts=frame->pts;
+                    if(directRender) {
+                        unsigned slot=0;
+                        while(slot<slotCount && display->planarBase(slot)!=frame->data[0]) ++slot;
+                        if(slot==slotCount) throw std::runtime_error("decoder bypassed DRM buffers");
+                        display->presentPlanar(slot);
+                        if(scanning) {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            recycleFrameLocked(scanning);
+                        }
+                        scanning=frame;
+                    } else {
+                        uploadSlot=(uploadSlot+1)%static_cast<unsigned>(slotCount);
+                        const auto copyBegin=Clock::now();
+                        display->copyPlanar(uploadSlot,frame->data,frame->linesize,
+                                            static_cast<uint32_t>(frame->width),
+                                            static_cast<uint32_t>(frame->height));
+                        const auto copyDone=Clock::now();
+                        copyTime.add(millis(copyDone-copyBegin));
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            recycleFrameLocked(frame);
+                        }
+                        frame=nullptr;
+                        display->presentPlanar(uploadSlot);
+                    }
+                    if(pts!=AV_NOPTS_VALUE)
+                        age.add((micros(Clock::now())-pts)/1000.0);
                     ++shown;
-                    av_frame_free(&scanning);
-                    scanning=frame;
                 } catch(const std::exception& e) {
                     std::cerr<<e.what()<<'\n';
                     failed=true;
@@ -114,27 +223,41 @@ struct Output {
         });
     }
     bool submit(AVFrame* image) {
-        AVFrame* clone=av_frame_clone(image);
-        if(!clone) return false;
+        AVFrame* holder=nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            pending.push_back(clone);
-            clone=nullptr;
+            if(!freeFrames.empty()) {
+                holder=freeFrames.back();
+                freeFrames.pop_back();
+            }
+        }
+        if(!holder) holder=av_frame_alloc();
+        if(!holder) return false;
+        av_frame_move_ref(holder,image);
+        AVFrame* dropped=nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending.push_back(holder);
             if(pending.size()>queueLimit) {
-                clone=pending.front();
+                dropped=pending.front();
                 pending.pop_front();
                 ++replaced;
             }
-            if(pending.size()>peakQueue) peakQueue=pending.size();
+            if(pending.size()>peakQueue) peakQueue=static_cast<unsigned>(pending.size());
         }
-        av_frame_free(&clone);
+        if(dropped) {
+            av_frame_unref(dropped);
+            std::lock_guard<std::mutex> lock(mutex);
+            if(freeFrames.size()<8) freeFrames.push_back(dropped);
+            else av_frame_free(&dropped);
+        }
         cv.notify_all();
         return true;
     }
 };
 static int getBuffer(AVCodecContext* ctx, AVFrame* frame, int) {
     auto& out=*static_cast<Output*>(ctx->opaque);
-    if(frame->format!=AV_PIX_FMT_YUV422P || frame->width!=1920 ||
+    if(frame->format!=out.expectedFormat || frame->width!=1920 ||
        frame->height<1080 || frame->height>int(Output::padded)) return AVERROR(EINVAL);
     int w=frame->width,h=frame->height,align[AV_NUM_DATA_POINTERS]={};
     avcodec_align_dimensions2(ctx,&w,&h,align);
@@ -143,7 +266,9 @@ static int getBuffer(AVCodecContext* ctx, AVFrame* frame, int) {
     {
         std::unique_lock<std::mutex> lock(out.mutex);
         auto available=[&]{
-            for(auto& candidate:out.slots) if(!candidate.used) {slot=&candidate;return true;}
+            for(size_t i=0;i<out.slotCount;++i) {
+                if(!out.slots[i].used) {slot=&out.slots[i];return true;}
+            }
             return false;
         };
         if(!out.cv.wait_for(lock,std::chrono::milliseconds(500),[&]{return out.failed || available();})
@@ -167,10 +292,6 @@ static void check(bool result,const char* message) {
 static bool threaded(const AVCodec* codec,bool frameThreads) {
     return codec && (codec->capabilities&(frameThreads?AV_CODEC_CAP_FRAME_THREADS:AV_CODEC_CAP_SLICE_THREADS));
 }
-static bool enabled(const char* name) {
-    const char* value=std::getenv(name);
-    return value && std::strcmp(value,"0")!=0;
-}
 
 int main(int argc,char** argv) {
     const std::string mode=argc>1?argv[1]:"";
@@ -189,6 +310,7 @@ int main(int argc,char** argv) {
     }
     const bool frameThreads=mode=="frame";
     const bool drain=!std::getenv("PINDI_SPEEDHQ_DRAIN") || enabled("PINDI_SPEEDHQ_DRAIN");
+    const bool directRender=!std::getenv("PINDI_SPEEDHQ_DR1") || enabled("PINDI_SPEEDHQ_DR1");
     std::signal(SIGINT,stop); std::signal(SIGTERM,stop);
     try {
         check(NDIlib_initialize(),"NDI initialization failed");
@@ -216,25 +338,22 @@ int main(int argc,char** argv) {
         std::unique_ptr<void,decltype(closeReceiver)> ndi(receiver,closeReceiver);
         std::unique_ptr<Display> display;
         Output output;
+        output.directRender=directRender;
+        output.slotCount=directRender?(frameThreads?8:4):3;
+        PacketPool packetPool;
         const auto* codec=avcodec_find_decoder_by_name("speedhq");
         check(codec,"FFmpeg SpeedHQ decoder unavailable");
         auto closeDecoder=[](AVCodecContext* p){avcodec_free_context(&p);};
         auto closePacket=[](AVPacket* p){av_packet_free(&p);};
         auto closeFrame=[](AVFrame* p){av_frame_free(&p);};
-        std::unique_ptr<AVCodecContext,decltype(closeDecoder)> ctx(avcodec_alloc_context3(codec),closeDecoder);
+        std::unique_ptr<AVCodecContext,decltype(closeDecoder)> ctx(nullptr,closeDecoder);
         std::unique_ptr<AVPacket,decltype(closePacket)> packet(av_packet_alloc(),closePacket);
         std::unique_ptr<AVFrame,decltype(closeFrame)> image(av_frame_alloc(),closeFrame);
-        check(ctx && packet && image,"FFmpeg allocation failed");
-        ctx->codec_tag=NDIlib_FourCC_video_type_ex_SHQ2_highest_bandwidth;
-        ctx->width=1920;ctx->height=1080;ctx->thread_count=4;ctx->thread_type=frameThreads?FF_THREAD_FRAME:FF_THREAD_SLICE;
-        ctx->opaque=&output;ctx->get_buffer2=getBuffer;
-        check(avcodec_open2(ctx.get(),codec,nullptr)==0,"SpeedHQ open failed");
-        const int active=ctx->active_thread_type;
+        check(packet && image,"FFmpeg allocation failed");
         std::cout.setf(std::ios::unitbuf);
-        std::cout<<"decoder requested="<<mode<<" active="<<(active&FF_THREAD_FRAME?"frame":active&FF_THREAD_SLICE?"slice":"none")
-                 <<" threads="<<ctx->thread_count<<" ready_limit="<<output.queueLimit<<" drain="<<drain<<'\n';
         if(!threaded(codec,frameThreads))
             std::cerr<<"warning: this FFmpeg SpeedHQ decoder has no "<<mode<<" threading; decoding is single-threaded\n";
+        unsigned expectedFourcc=0;
         unsigned frames=0,last=0,lastShown=0,staleDropped=0,shownSeen=0;
         double decode=0;
         auto start=Clock::now(), report=start, lastVideo=start, lastShownChange=start;
@@ -248,10 +367,7 @@ int main(int argc,char** argv) {
             }
             auto receivedAt=Clock::now();
             // SpeedHQ frames decode independently, so a backlog can skip straight to the newest frame.
-            while(drain) {
-                NDIlib_recv_queue_t queue{};
-                NDIlib_recv_get_queue(receiver,&queue);
-                if(queue.video_frames<=0) break;
+            for(int drained=0; drain && drained<16; ++drained) {
                 NDIlib_video_frame_v2_t newer{};
                 if(NDIlib_recv_capture_v3(receiver,&newer,nullptr,nullptr,0)!=NDIlib_frame_type_video) break;
                 NDIlib_recv_free_video_v2(receiver,&video);
@@ -268,22 +384,44 @@ int main(int argc,char** argv) {
                 std::cout<<"source_format fourcc="<<fourccText(fourcc)<<" width="<<video.xres<<" height="<<video.yres
                          <<" rate="<<video.frame_rate_N<<"/"<<video.frame_rate_D<<" progressive="<<progressive
                          <<" bytes="<<video.data_size_in_bytes<<'\n';
+            const bool supportedFourcc=(fourcc==fourccSHQ2 || fourcc==fourccSHQ0);
             // Validate before HDMI is taken over; a later format change also hands control back to the service.
-            if(fourcc!=ctx->codec_tag || video.xres!=1920 || video.yres!=1080 || !progressive ||
+            if(!supportedFourcc || (expectedFourcc && fourcc!=expectedFourcc) ||
+               video.xres!=1920 || video.yres!=1080 || !progressive ||
                !video.p_data || video.data_size_in_bytes<=0) {
                 std::cerr<<"unsupported_format fourcc="<<fourccText(fourcc)<<" size="<<video.xres<<"x"<<video.yres
                          <<" progressive="<<progressive<<'\n';
                 return unsupportedExit;
             }
             if(!display) {
-                display=std::make_unique<Display>(1920,1080,video.frame_rate_N,video.frame_rate_D,output.padded);
+                expectedFourcc=fourcc;
+                output.expectedFormat=fourcc==fourccSHQ0 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV422P;
+                const uint32_t drmFmt=fourcc==fourccSHQ0 ? DRM_FORMAT_YUV420 : DRM_FORMAT_YUV422;
+                ctx.reset(avcodec_alloc_context3(codec));
+                check(ctx!=nullptr,"FFmpeg context allocation failed");
+                ctx->codec_tag=expectedFourcc;
+                ctx->width=1920;ctx->height=1080;ctx->thread_count=4;
+                ctx->thread_type=frameThreads?FF_THREAD_FRAME:FF_THREAD_SLICE;
+                ctx->flags|=AV_CODEC_FLAG_LOW_DELAY;
+                if(directRender) {
+                    ctx->opaque=&output;
+                    ctx->get_buffer2=getBuffer;
+                }
+                check(avcodec_open2(ctx.get(),codec,nullptr)==0,"SpeedHQ open failed");
+                const int active=ctx->active_thread_type;
+                std::cout<<"decoder requested="<<mode
+                         <<" active="<<(active&FF_THREAD_FRAME?"frame":active&FF_THREAD_SLICE?"slice":"none")
+                         <<" threads="<<ctx->thread_count<<" ready_limit="<<output.queueLimit
+                         <<" drain="<<drain<<" dr1="<<directRender<<" slots="<<output.slotCount
+                         <<" fourcc="<<fourccText(expectedFourcc)<<'\n';
+                display=std::make_unique<Display>(1920,1080,video.frame_rate_N,video.frame_rate_D,
+                                                  output.padded,drmFmt,output.slotCount);
                 output.display=display.get();
                 output.start();
                 lastShownChange=Clock::now();
             }
             const auto begin=Clock::now();
-            check(av_new_packet(packet.get(),video.data_size_in_bytes)==0,"packet allocation failed");
-            std::memcpy(packet->data,video.p_data,video.data_size_in_bytes);
+            check(packetPool.fill(packet.get(),video.p_data,video.data_size_in_bytes),"packet allocation failed");
             packet->pts=micros(receivedAt);
             received.reset();
             int rc=avcodec_send_packet(ctx.get(),packet.get());
@@ -291,7 +429,7 @@ int main(int argc,char** argv) {
             check(rc==0,"SpeedHQ packet rejected");
             rc=avcodec_receive_frame(ctx.get(),image.get());
             if(rc==AVERROR(EAGAIN)) continue;
-            check(rc==0 && image->format==AV_PIX_FMT_YUV422P,"SpeedHQ did not return planar 4:2:2");
+            check(rc==0 && image->format==output.expectedFormat,"SpeedHQ returned unexpected pixel format");
             const auto decoded=Clock::now();
             check(output.submit(image.get()),"cannot queue decoded frame");
             av_frame_unref(image.get());
@@ -311,10 +449,14 @@ int main(int argc,char** argv) {
                 std::cout<<"fps="<<1000*n/millis(now-report)<<" frames="<<frames<<" sdk_video_drops="<<dropped.video_frames
                          <<" queue_video="<<queue.video_frames<<" stale_dropped="<<staleDropped
                          <<" display_fps="<<1000*(shown-lastShown)/millis(now-report)<<" shown="<<shown
-                         <<" decode_ms="<<decode/n<<" ready_replaced="<<output.replaced.load()
-                         <<" peak_ready="<<output.peakQueue<<" direct_allocations="<<output.allocations;
+                         <<" decode_ms="<<(n?decode/n:0.0)<<" ready_replaced="<<output.replaced.load()
+                         <<" peak_ready="<<output.peakQueue<<" direct_allocations="<<output.allocations
+                         <<" dr1="<<directRender;
+                if(!directRender)
+                    LatencyStats::print(std::cout,"copy",output.copyTime.take());
                 LatencyStats::print(std::cout,"age",output.age.take());
-                std::cout<<" profile=advanced_speedhq output=direct_planar threads="<<mode<<'\n';
+                std::cout<<" profile=advanced_speedhq output="<<(directRender?"direct_planar":"cached_planar")
+                         <<" threads="<<mode<<'\n';
                 report=now;last=frames;lastShown=shown;decode=0;
             }
         }
