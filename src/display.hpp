@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>
@@ -28,12 +29,15 @@ class Display {
     uint32_t connector=0, crtc=0, plane=0;
     drmModeModeInfo mode{};
     drmModeCrtc* saved=nullptr;
-    struct Buffer { uint32_t handle=0, pitch=0, fb=0; uint64_t size=0; void* data=MAP_FAILED; } buffers[2];
+    struct Buffer { uint32_t handle=0, pitch=0, fb=0; uint64_t size=0; void* data=MAP_FAILED; };
+    std::vector<Buffer> buffers;
     unsigned next=0;
     unsigned crtcIndex=0;
     uint32_t pixelFormat=DRM_FORMAT_UYVY;
     uint32_t width=0,height=0;
     bool modeset=false, blockingPlaneUpdate=false;
+    bool planar=false;
+    uint32_t paddedHeight=0;
     static double refresh(const drmModeModeInfo& m) {
         return m.htotal && m.vtotal ? 1000.0*m.clock/m.htotal/m.vtotal : m.vrefresh;
     }
@@ -54,10 +58,16 @@ class Display {
     }();
     static void require(bool ok,const char* msg) { if(!ok) throw std::runtime_error(msg); }
     void allocate(Buffer& b,uint32_t w,uint32_t h,uint32_t format,uint32_t bpp) {
-        drm_mode_create_dumb c{}; c.width=w;c.height=format==DRM_FORMAT_NV16?h*2:h;c.bpp=bpp;
+        drm_mode_create_dumb c{}; c.width=w;c.height=format==DRM_FORMAT_YUV422?paddedHeight*2:format==DRM_FORMAT_NV16?h*2:h;c.bpp=bpp;
         require(drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&c)==0,"CREATE_DUMB failed");
         b.handle=c.handle;b.pitch=c.pitch;b.size=c.size;
         uint32_t handles[4]={b.handle}, pitches[4]={b.pitch}, offsets[4]={};
+        if(format==DRM_FORMAT_YUV422) {
+            handles[1]=handles[2]=b.handle;
+            pitches[1]=pitches[2]=b.pitch/2;
+            offsets[1]=b.pitch*paddedHeight;
+            offsets[2]=offsets[1]+pitches[1]*paddedHeight;
+        }
         if(format==DRM_FORMAT_NV16){handles[1]=b.handle;pitches[1]=b.pitch;offsets[1]=b.pitch*h;}
         require(drmModeAddFB2(fd,w,h,format,handles,pitches,offsets,&b.fb,0)==0,"AddFB2 failed");
         drm_mode_map_dumb m{};m.handle=b.handle;
@@ -83,7 +93,7 @@ class Display {
         close(fd);fd=-1;
     }
 public:
-    Display(uint32_t w,uint32_t h,int rateN,int rateD):width(w),height(h) {
+    Display(uint32_t w,uint32_t h,int rateN,int rateD,uint32_t padded=0):buffers(padded?8:2),width(w),height(h),planar(padded!=0),paddedHeight(padded) {
         const double fps=rateN>0 && rateD>0 ? double(rateN)/rateD : 60.0;
         try {
             for(int i=0;i<8 && fd<0;++i){
@@ -129,7 +139,8 @@ public:
             crtcIndex=static_cast<unsigned>(index);
             auto* p=drmModeGetPlaneResources(fd);
             require(p!=nullptr,"No DRM planes");
-            for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY, DRM_FORMAT_NV16}) {
+            for(uint32_t format : {DRM_FORMAT_UYVY, DRM_FORMAT_YUYV, DRM_FORMAT_YVYU, DRM_FORMAT_VYUY, DRM_FORMAT_NV16, DRM_FORMAT_YUV422}) {
+            if(planar!=(format==DRM_FORMAT_YUV422)) continue;
             for(uint32_t i=0;i<p->count_planes && !plane;++i){
                 auto* q=drmModeGetPlane(fd,p->planes[i]);
                 if(!q)continue;
@@ -141,7 +152,7 @@ public:
             drmModeFreePlaneResources(p);
             require(plane!=0,"No compatible YUV422 overlay plane available; inspect modetest -M vc4 -p");
             allocate(background,mode.hdisplay,mode.vdisplay,DRM_FORMAT_XRGB8888,32);
-            for(auto& b:buffers)allocate(b,w,h,pixelFormat,pixelFormat==DRM_FORMAT_NV16?8:16);
+            for(auto& b:buffers)allocate(b,w,h,pixelFormat,(pixelFormat==DRM_FORMAT_NV16 || planar)?8:16);
             require(drmModeSetCrtc(fd,crtc,background.fb,0,0,&connector,1,&mode)==0,"HDMI modeset failed");
             modeset=true;
             std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<refresh(mode)<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
@@ -163,8 +174,24 @@ public:
         if(w==width && h==height) return;
         require(drmModeSetPlane(fd,plane,crtc,0,0,0,0,0,0,0,0,0,0)==0,"Cannot release old video buffers");
         for(auto& buffer:buffers) release(buffer);
-        for(auto& buffer:buffers) allocate(buffer,w,h,pixelFormat,pixelFormat==DRM_FORMAT_NV16?8:16);
+        for(auto& buffer:buffers) allocate(buffer,w,h,pixelFormat,(pixelFormat==DRM_FORMAT_NV16 || planar)?8:16);
         width=w;height=h;next=0;
+    }
+    void planes(unsigned index,uint8_t** data,int* lines) {
+        auto& b=buffers.at(index);
+        data[0]=static_cast<uint8_t*>(b.data);
+        data[1]=data[0]+b.pitch*paddedHeight;
+        data[2]=data[1]+b.pitch/2*paddedHeight;
+        lines[0]=b.pitch;
+        lines[1]=lines[2]=b.pitch/2;
+    }
+    void* planarBase(unsigned index) { return buffers[index].data; }
+    size_t planarSize(unsigned index) { return buffers[index].size; }
+    void presentPlanar(unsigned index) {
+        auto& b=buffers.at(index);
+        require(planar && blockingPlaneUpdate,"Direct planar output requires blocking vc4 plane commits");
+        require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,
+                                0,0,width<<16,height<<16)==0,"Planar plane update failed");
     }
     void show(const uint8_t* data,int stride,uint32_t w,uint32_t h,double aspect=0){
         require(data && w==width && h==height && stride>=int(w*2),"Video format/size changed or invalid stride");
