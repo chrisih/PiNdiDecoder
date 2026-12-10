@@ -100,8 +100,8 @@ int main(int argc,char** argv) try {
         const auto end=setting+std::strlen(setting);
         int value=0;
         const auto result=std::from_chars(setting,end,value);
-        if (result.ec==std::errc{} && result.ptr==end && value>=1 && value<=3) depth=value;
-        else std::cerr<<"[isp] ignoring PINDI_ISP_DEPTH="<<setting<<"; expected 1-3\n";
+        if (result.ec==std::errc{} && result.ptr==end && value>=2 && value<=3) depth=value;
+        else std::cerr<<"[isp] ignoring PINDI_ISP_DEPTH="<<setting<<"; expected 2 or 3\n";
     }
     std::cerr<<"[isp] pipeline depth "<<depth<<"\n";
     Isp isp;
