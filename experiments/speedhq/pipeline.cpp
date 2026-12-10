@@ -7,6 +7,7 @@ extern "C" {
 #include "display.hpp"
 #include "fast_copy.hpp"
 #include "latency_stats.hpp"
+#include "rt_priority.h"
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -174,6 +175,7 @@ struct Output {
     }
     void start() {
         hdmi=std::thread([this] {
+            pindi_rt_presentation_thread("[speedhq]");
             AVFrame* scanning=nullptr;
             unsigned uploadSlot=0;
             for(;;) {

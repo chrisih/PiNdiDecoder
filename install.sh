@@ -8,16 +8,22 @@ artifact=""
 standard_sdk=""
 advanced_sdk=""
 check=0
+temp_soft_limit=""
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 usage() {
   echo "Usage: bash install.sh [--standard-sdk ARCHIVE_OR_DIR] [--advanced-sdk ARCHIVE_OR_DIR]"
   echo "                       [--artifact FILE] [--check] [--wired-only] [--ram-logs] [--hardware-watchdog]"
+  echo "                       [--temp-soft-limit 60-70]"
 }
 while (($#)); do
   case "$1" in
     --ram-logs) ram_logs=1; shift ;;
     --hardware-watchdog) hw_watchdog=1; shift ;;
     --wired-only) wired=1; shift ;;
+    --temp-soft-limit)
+      (($# >= 2)) && [[ $2 =~ ^(6[0-9]|70)$ ]] || { usage; exit 2; }
+      temp_soft_limit=$2
+      shift 2 ;;
     --artifact|--standard-sdk|--advanced-sdk)
       (($# >= 2)) || { usage; exit 2; }
       path=$(realpath -e -- "$2")
@@ -37,7 +43,12 @@ done
 . /etc/os-release
 [[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
 if ((wired && !check)); then
-  ip -4 route show default | grep -q 'dev eth0' || { echo "Connect Ethernet (eth0) before disabling radios."; exit 1; }
+  # Any wired default route counts, including USB Ethernet adapters (eth1, enx...).
+  wired_route=0
+  while read -r dev; do
+    [[ -e /sys/class/net/$dev/wireless || -e /sys/class/net/$dev/phy80211 ]] || wired_route=1
+  done < <(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
+  ((wired_route)) || { echo "Connect wired Ethernet (eth0 or a USB adapter) before disabling radios."; exit 1; }
   read -r -p "Disable Wi-Fi and Bluetooth after reboot? [y/N] " answer
   [[ $answer == y || $answer == Y ]] || exit 1
 fi
@@ -227,6 +238,19 @@ if ((wired)); then
     printf '\n[all]\n# BEGIN PiNdiDecoder radios\ndtoverlay=disable-wifi\ndtoverlay=disable-bt\n# END PiNdiDecoder radios\n' | sudo tee -a "$cfg" >/dev/null
   fi
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
+fi
+if [[ -n $temp_soft_limit ]]; then
+  cfg=/boot/firmware/config.txt
+  test -f "$cfg"
+  sudo cp -an "$cfg" "$cfg.pindi-backup"
+  if grep -q '^# BEGIN PiNdiDecoder thermal$' "$cfg"; then
+    sudo sed -i "/^# BEGIN PiNdiDecoder thermal\$/,/^# END PiNdiDecoder thermal\$/s/^temp_soft_limit=.*/temp_soft_limit=$temp_soft_limit/" "$cfg"
+  else
+    printf '\n[all]\n# BEGIN PiNdiDecoder thermal\ntemp_soft_limit=%s\n# END PiNdiDecoder thermal\n' "$temp_soft_limit" | sudo tee -a "$cfg" >/dev/null
+  fi
+  model=$(tr -d '\0' 2>/dev/null < /proc/device-tree/model || true)
+  [[ $model == *"3 Model B Plus"* ]] || echo "Note: only the Raspberry Pi 3B+ uses temp_soft_limit; detected: ${model:-unknown}."
+  echo "temp_soft_limit=$temp_soft_limit takes effect after reboot. Above 60 °C it can cause instability without good cooling. Backup: $cfg.pindi-backup"
 fi
 # Install the network controller and publish its API via DNS-SD.
 install_atomic 755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui

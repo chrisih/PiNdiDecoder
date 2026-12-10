@@ -35,6 +35,7 @@ StartLimitIntervalSec=0
 Type=simple
 Nice=-10
 ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui --player-service
+ExecStopPost=/usr/bin/python3 /usr/local/bin/pindi-webui --player-restore
 Restart=always
 RestartSec=5
 LogRateLimitIntervalSec=30s
@@ -87,7 +88,19 @@ def live_status():
         result["power_flags"]=hex(flags)
         result["undervoltage"]=bool(flags&1)
         result["throttled"]=bool(flags&4)
+        names=((0,"Unterspannung"),(1,"Takt gedeckelt"),(2,"gedrosselt"),(3,"Temperatur-Softlimit"))
+        result["limits_now"]=[name for bit,name in names if flags&(1<<bit)]
+        result["limits_since_boot"]=[name for bit,name in names if flags&(1<<(bit+16))]
     except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+        pass
+    try:
+        p=subprocess.run(["vcgencmd","measure_clock","arm"],capture_output=True,text=True,timeout=2,check=True)
+        result["arm_mhz"]=round(int(p.stdout.strip().split("=",1)[1])/1e6)
+    except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+        pass
+    try:
+        result["governor"]=Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").read_text().strip()
+    except OSError:
         pass
     return result
 def install_unit():
@@ -231,12 +244,72 @@ def advanced_service(tools):
     launcher=(tools or ADVANCED_RUNTIME)/"service.py"
     return launcher if launcher.is_file() else None
 
+TUNING_STATE=Path("/run/pindi-tuning.json")
+def tune_sysfs(saved,path,value):
+    try:
+        current=path.read_text().strip()
+        if current!=value:
+            saved.setdefault(str(path),current)
+            path.write_text(value+"\n")
+    except OSError:
+        pass
+def apply_player_tuning():
+    """Hold the clocks up while playing; ExecStopPost restores the saved values."""
+    try:
+        saved=json.loads(TUNING_STATE.read_text())
+    except (OSError,ValueError):
+        saved={}
+    if not isinstance(saved,dict):
+        saved={}
+    # With ondemand the firmware lowers the ARM, core and SDRAM clocks while the CPUs are idle;
+    # performance keeps them at their maximum in every profile.
+    if os.environ.get("PINDI_CPU_GOVERNOR")!="0":
+        for path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor")):
+            try:
+                available=path.with_name("scaling_available_governors")
+                if available.is_file() and "performance" not in available.read_text().split():
+                    continue
+            except OSError:
+                continue
+            tune_sysfs(saved,path,"performance")
+    # Optional Receive Packet Steering, e.g. PINDI_RPS_CPUS=e moves packet processing from CPU0 to CPUs 1-3.
+    rps=os.environ.get("PINDI_RPS_CPUS","").strip().lower()
+    if rps:
+        if len(rps)<=8 and all(c in "0123456789abcdef" for c in rps):
+            for path in sorted(Path("/sys/class/net").glob("*/queues/rx-*/rps_cpus")):
+                if path.parts[-4]!="lo":
+                    tune_sysfs(saved,path,rps)
+        else:
+            print(f"[tuning] ignoring PINDI_RPS_CPUS={rps!r}; expected a hex CPU mask such as e",file=sys.stderr,flush=True)
+    if saved:
+        try:
+            TUNING_STATE.write_text(json.dumps(saved))
+            print("[tuning] "+" ".join(f"{name}={Path(name).read_text().strip()}" for name in saved),
+                  file=sys.stderr,flush=True)
+        except OSError:
+            pass
+def restore_player_tuning():
+    try:
+        saved=json.loads(TUNING_STATE.read_text())
+    except (OSError,ValueError):
+        return
+    if not isinstance(saved,dict):
+        saved={}
+    for name,value in saved.items():
+        if name.startswith("/sys/") and isinstance(value,str):
+            try:
+                Path(name).write_text(value+"\n")
+            except OSError:
+                pass
+    TUNING_STATE.unlink(missing_ok=True)
+
 def service_main():
     saved=json.loads((ROOT/"selection.json").read_text())
     source=saved["source"]
     profile=saved["profile"]
     if not isinstance(source,str) or not source or profile not in profiles:
         raise ValueError("Invalid selection")
+    apply_player_tuning()
     env=os.environ.copy()
     tools=release_tools()
     if tools and audio_enabled() and env.get("PINDI_AUDIO")!="0":
@@ -259,6 +332,9 @@ def service_main():
 import sys
 if sys.argv[1:]==["--player-service"]:
     service_main()
+if sys.argv[1:]==["--player-restore"]:
+    restore_player_tuning()
+    sys.exit(0)
 def player_version(path="/usr/local/bin/pindi"):
     try:
         result=subprocess.run([str(path),"--version"],capture_output=True,text=True,timeout=3,check=True)
@@ -448,7 +524,7 @@ function plot(id,raw,unit,minScale){
  ctx.stroke();
 }
 function charts(a,m){plot("temperature",a.temperature,"°C",85);plot("cpu",m.cpu_pct,"%",100);plot("fps",m.display_fps,"fps",30)}
-async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),"CPU (Prozess): "+(m.cpu_pct??"—")+" %","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Unterspannung: "+(a.undervoltage===undefined?"—":a.undervoltage?"JA":"Nein"),"Drosselung: "+(a.throttled===undefined?"—":a.throttled?"JA":"Nein"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");let input=document.getElementById("source");
+async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),...(m.decode_p50_ms?["Decoder p50/p95: "+m.decode_p50_ms+" / "+m.decode_p95_ms+" ms"]:[]),"CPU (Prozess): "+(m.cpu_pct??"—")+" %",...(m.irq_cpu_max_pct?["IRQ-Last max.: "+(+m.irq_cpu_max_pct).toFixed(1)+" % (CPU "+m.irq_cpu+")"]:[]),"CPU-Takt: "+(a.arm_mhz??"—")+" MHz ("+(a.governor??"—")+")","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Leistungsgrenzen jetzt: "+(a.limits_now===undefined?"—":a.limits_now.join(", ")||"keine"),"Leistungsgrenzen seit Boot: "+(a.limits_since_boot===undefined?"—":a.limits_since_boot.join(", ")||"keine"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");let input=document.getElementById("source");
 d.replaceChildren(new Option("Quelle auswählen",""));
 for(const name of a)d.add(new Option(name,name));
 if(a.length===1 && !input.value)input.value=a[0];

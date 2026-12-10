@@ -68,10 +68,12 @@ share of all frames offered (decoded + `sdk_video_drops` + `stale_dropped`).
 To compare `slice` and `frame`, run each for a few minutes and compare
 `display_fps`, `age_p50_ms` / `age_p95_ms` and `lost_pct`.
 
-On a Pi 3B, the earlier three-frame queue with frame threading gave 29.83
+On a Pi 3B with a USB Gigabit Ethernet adapter (the built-in port is limited
+to 100 Mbit/s), the earlier three-frame queue with frame threading gave 29.83
 HDMI fps over 63 seconds at about 263 Mbit/s, with no SDK video drops and no
-replaced ready frames. These results are for a synthetic high-detail test
-clip.
+replaced ready frames. All USB devices share the Pi 3's 480 Mbit/s USB 2.0
+bus, so this is close to the practical limit. These results are for a
+synthetic high-detail test clip.
 
 A Full NDI 1080p29.97 source on a Pi 3B (commit `73cdb8d`) gave:
 

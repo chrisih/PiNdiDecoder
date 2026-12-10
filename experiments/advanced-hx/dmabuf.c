@@ -16,6 +16,7 @@
 #include <drm_fourcc.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include "rt_priority.h"
 
 enum { width=1920, height=1080 };
 static uint32_t plane_id, crtc_id;
@@ -255,6 +256,7 @@ static void release_slot_locked(int idx) {
 }
 static void *presenter_loop(void *unused) {
     (void)unused;
+    pindi_rt_presentation_thread("[dmabuf]");
     const uint64_t frame_ns=(uint64_t)rate_d*1000000000ULL/rate_n;
     pthread_mutex_lock(&lock);
     for(;;) {

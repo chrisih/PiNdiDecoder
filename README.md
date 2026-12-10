@@ -142,9 +142,9 @@ Environment=PINDI_SPEEDHQ_THREADS=frame
 `/etc/systemd/system/pindi-player.service.d/override.conf`, run
 `sudo systemctl daemon-reload` and restart the service.
 
-While the Quality service runs, it sets the CPU governor to `performance`
-(`PINDI_CPU_GOVERNOR=0` disables this) and restores the previous governor when
-it exits or hands over to the standard player.
+The Quality service also sets the CPU governor itself when it is started
+manually; see [Raspberry Pi tuning](#raspberry-pi-tuning) for the service-wide
+settings.
 
 ### Latency metrics
 
@@ -157,8 +157,20 @@ timestamp propagation and KMS out-fence completion. The fallback FFmpeg HX
 pipeline cannot follow a frame through FFmpeg and reports an estimate
 (`age_kind=estimate`): queue age plus frames between pipe and display.
 `max_frame_interval_ms` and `max_present_ms` are maxima of the last interval.
+The in-process `v4l2_dmabuf` pipeline also reports `decode_p50_ms` and
+`decode_p95_ms`: the time from queuing an access unit on the V4L2 decoder until
+the decoded picture is dequeued. The rest of `age_*` is input queueing, the
+one-frame mailbox and the scanout wait. The web UI shows the decoder time when
+it is available.
 For end-to-end values, film a running clock on the sender screen and the HDMI
 output with one camera and compare the two times over several frames.
+
+To compare the HX pipelines on your hardware, run the Quality profile for a few
+minutes with the default (`PINDI_HX_PIPELINE=ffmpeg`, `age_kind=estimate`) and
+then with `PINDI_HX_PIPELINE=auto` (`output=v4l2_dmabuf`, `age_kind=measured`),
+and compare `display_fps`, `age_p50_ms`, `age_p95_ms`, `cpu_pct` and the
+camera measurement. The default stays `ffmpeg` until such measurements favor
+the direct pipeline.
 
 `PINDI_HDMI_REFRESH` (20–120) makes the standard and SpeedHQ players prefer an
 HDMI mode with that refresh rate, for example `30` or `60`.
@@ -175,6 +187,57 @@ SDK's normal decoder path. Standard playback does not require the hook.
 
 The player service uses systemd to restart after a watchdog exit. Use the
 service for unattended playback and ensure it can acquire the HDMI DRM device.
+
+### Raspberry Pi tuning
+
+The player service applies these settings in every profile and restores the
+previous values when it stops (`ExecStopPost`). Set the variables with a
+systemd drop-in as shown in [Optional playback paths](#optional-playback-paths).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PINDI_CPU_GOVERNOR` | enabled | Sets the `performance` CPU governor. With the default `ondemand` governor the firmware lowers the ARM, core and SDRAM clocks while the CPUs are idle. `0` keeps the system governor. |
+| `PINDI_RT_PRIORITY` | `10` | `SCHED_FIFO` priority (1–49) of the HDMI presentation threads (standard player, SpeedHQ player, both DMA-BUF outputs). Decoding and network threads keep normal scheduling. The ISP player receives and presents in one thread and also keeps normal scheduling. `0` disables it. If the kernel refuses real-time scheduling, the player logs it and continues. |
+| `PINDI_RPS_CPUS` | unset | Hexadecimal CPU mask for Receive Packet Steering on all network interfaces except `lo`, for example `e` for CPUs 1–3. USB and network interrupts are handled on CPU0; RPS moves the packet processing to the other cores. |
+
+The `fps=` lines of the standard player (`--diag`) report the network
+interface of the default route (override with `PINDI_NET_IFACE`), its receive
+rate in Mbit/s, and `irq_cpu_max_pct` / `irq_cpu`, the CPU with the highest
+hard and soft interrupt load. Try `PINDI_RPS_CPUS=e` only when that CPU is
+close to saturation at high bitrates, and keep it only if `sdk_video_drops` or
+`display_fps` improve.
+
+**Network.** On the Pi 3B and 3B+ all USB traffic, including Ethernet, shares one
+480 Mbit/s USB 2.0 bus. The Pi 3B's built-in port runs at 100 Mbit/s, and a USB
+Gigabit adapter or the Pi 3B+'s built-in Gigabit port reaches roughly
+300 Mbit/s in practice. Full NDI 1080p needs most of that, so keep other USB
+devices (storage, cameras) idle during playback. HX streams need far less.
+`install.sh --wired-only` accepts any wired default route, including USB
+adapters.
+
+**Cooling and power.** The firmware lowers the clocks on undervoltage (below
+about 4.63 V) and on high temperature. The Pi 3B+ also reduces the ARM clock
+from 1.4 to 1.2 GHz above its soft limit of 60 °C. Use the recommended 2.5 A
+power supply and a heatsink or fan. The web UI shows the ARM clock, the
+governor, and the current and since-boot limits from `vcgencmd get_throttled`
+(undervoltage, frequency capped, throttled, soft temperature limit). With good
+cooling, `install.sh --temp-soft-limit 60-70` writes `temp_soft_limit` to
+`/boot/firmware/config.txt` (only the Pi 3B+ uses it; the Raspberry Pi
+documentation warns that higher values can cause instability). Remove the
+`PiNdiDecoder thermal` block to return to the default.
+
+**Overclocking** is not applied by PiNdiDecoder. Consider it only when the
+web UI shows no limits and the CPU is still saturated. The documented defaults
+are:
+
+| Model | `arm_freq` | `core_freq` | `h264_freq` | `sdram_freq` |
+|---|---:|---:|---:|---:|
+| Pi 3B | 1200 | 400 | 400 | 450 |
+| Pi 3B+ | 1400 | 400 | 400 | 500 |
+
+Raise values in small steps, keep `force_turbo=0`, and check stability and
+`vcgencmd get_throttled` under load. Combining `force_turbo=1` with
+`over_voltage` sets a permanent warranty bit.
 
 ### TV remote over HDMI-CEC
 
@@ -219,7 +282,9 @@ Supply the separately obtained Advanced SDK with `--advanced-sdk ARCHIVE_OR_DIR`
 The installer lets you review the vendor license for each archive, builds the
 Advanced receiver locally and installs its library separately.
 Rebuild an existing Advanced receiver with the release installer to enable the
-fast connection-aware stall detection. The Web UI update installs the supervisor
+fast connection-aware stall detection, the real-time presentation thread and the
+decoder timing of the in-process HX pipeline, and the real-time presentation of
+the SpeedHQ player. The Web UI update installs the supervisor
 and output modules, while the locally linked receiver is built by the installer.
 
 ```sh

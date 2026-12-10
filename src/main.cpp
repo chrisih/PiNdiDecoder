@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "display.hpp"
 #include "latency_stats.hpp"
+#include "rt_priority.h"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -55,12 +56,63 @@ public:
     }
 };
 
+// Interface of the default route with the lowest metric, so USB adapters (eth1, enx...) are measured.
+static std::string defaultRouteInterface() {
+    std::ifstream in("/proc/net/route");
+    std::string line,best="eth0";
+    unsigned long bestMetric=~0ul;
+    std::getline(in,line);
+    while(std::getline(in,line)) {
+        std::istringstream fields(line);
+        std::string iface,destination,gateway,flags,refcnt,use;
+        unsigned long metric=0;
+        if(fields>>iface>>destination>>gateway>>flags>>refcnt>>use>>metric &&
+           destination=="00000000" && metric<bestMetric) {
+            best=iface;
+            bestMetric=metric;
+        }
+    }
+    return best;
+}
+
 struct Diagnostics {
     std::string iface="eth0";
     std::map<std::string,uint64_t> previous;
     std::map<std::string,uint64_t> threads;
+    // Per CPU: hard+soft IRQ jiffies and total jiffies from /proc/stat.
+    std::map<unsigned,std::pair<uint64_t,uint64_t>> cpuIrq;
     bool ready=false;
-    Diagnostics() { if (auto p=std::getenv("PINDI_NET_IFACE")) iface=p; }
+    Diagnostics() {
+        if (auto p=std::getenv("PINDI_NET_IFACE")) iface=p;
+        else iface=defaultRouteInterface();
+    }
+    // USB and network interrupts land on CPU0 by default; a busy CPU0 here explains drops at high bitrates.
+    void sampleIrq() {
+        std::map<unsigned,std::pair<uint64_t,uint64_t>> next;
+        std::ifstream stat("/proc/stat");
+        for(std::string line; std::getline(stat,line);) {
+            if(line.size()<4 || line.compare(0,3,"cpu")!=0 || line[3]<'0' || line[3]>'9') continue;
+            std::istringstream fields(line.substr(3));
+            unsigned cpu=0;
+            uint64_t v[8]{}; // user nice system idle iowait irq softirq steal
+            if(!(fields>>cpu)) continue;
+            for(auto& value:v) fields>>value;
+            uint64_t total=0;
+            for(auto value:v) total+=value;
+            next[cpu]={v[5]+v[6],total};
+        }
+        if(ready) {
+            double peak=-1; unsigned peakCpu=0;
+            for(const auto& [cpu,now]:next) {
+                auto old=cpuIrq.find(cpu);
+                if(old==cpuIrq.end() || now.second<=old->second.second || now.first<old->second.first) continue;
+                const double pct=100.0*(now.first-old->second.first)/(now.second-old->second.second);
+                if(pct>peak) {peak=pct;peakCpu=cpu;}
+            }
+            if(peak>=0) std::cout<<" irq_cpu_max_pct="<<peak<<" irq_cpu="<<peakCpu;
+        }
+        cpuIrq=std::move(next);
+    }
     void sample(double elapsed) {
         const char* names[]={"rx_bytes","tx_bytes","rx_errors","rx_dropped","tx_errors","tx_dropped"};
         for(auto name:names) {
@@ -96,6 +148,7 @@ struct Diagnostics {
         }
         threads=std::move(next);
         if(ready) std::cout<<" peak_thread_pct="<<peak<<" tid="<<peakId<<" thread="<<peakName;
+        sampleIrq();
         ready=true;
     }
 };
@@ -212,6 +265,7 @@ private:
     std::thread worker;
 public:
     Playback():worker([this]{
+        pindi_rt_presentation_thread("[display]");
         try {
             std::unique_ptr<Display> display;
             int rateN=0,rateD=0;
