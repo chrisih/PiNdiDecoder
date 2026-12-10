@@ -849,6 +849,7 @@ class V4l2DrmPipeline {
 					failWith(1, "VIDIOC_DQBUF(CAPTURE) failed");
 					return;
 				}
+				const int64_t dequeuedUs = steadyUs(Clock::now());
 				if ((b.flags & V4L2_BUF_FLAG_ERROR) || plane.bytesused == 0) {
 					if (!(b.flags & V4L2_BUF_FLAG_LAST)) queueCaptureIndex(static_cast<int>(b.index));
 					continue;
@@ -876,7 +877,7 @@ class V4l2DrmPipeline {
 				int64_t decodeUs = -1;
 				for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
 					if (it->rxUs == rxUs) {
-						decodeUs = std::max<int64_t>(0, steadyUs(Clock::now()) - it->queuedUs);
+						decodeUs = std::max<int64_t>(0, dequeuedUs - it->queuedUs);
 						inFlight_.erase(it);
 						break;
 					}

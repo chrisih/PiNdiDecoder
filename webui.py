@@ -269,24 +269,45 @@ def advanced_service(tools):
     return launcher if launcher.is_file() else None
 
 TUNING_STATE=Path("/run/pindi-tuning.json")
-def tune_sysfs(saved,path,value):
+def read_tuning_state():
     try:
-        current=path.read_text().strip()
-        if current!=value:
-            saved.setdefault(str(path),current)
-            path.write_text(value+"\n")
-    except OSError:
-        pass
+        saved = json.loads(TUNING_STATE.read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(saved, dict) or not all(isinstance(k, str) and k.startswith("/sys/")
+                                               and isinstance(v, str) for k, v in saved.items()):
+        raise ValueError("Invalid tuning state")
+    return saved
+
+def write_tuning_state(saved):
+    # /run is cleared at boot. An atomic replacement protects ExecStopPost if
+    # the player is killed while journaling the next sysfs change.
+    tmp = TUNING_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved))
+    tmp.replace(TUNING_STATE)
+
+def tune_sysfs(saved, path, value):
+    try:
+        current = path.read_text().strip()
+        if current == value:
+            return
+        name = str(path)
+        if name not in saved:
+            updated = {**saved, name: current}
+            write_tuning_state(updated)
+            saved[name] = current
+        path.write_text(value + "\n")
+        print(f"[tuning] {path}={value}", file=sys.stderr, flush=True)
+    except OSError as error:
+        print(f"[tuning] could not set {path}: {error}", file=sys.stderr, flush=True)
+
 def apply_player_tuning():
     """Hold the clocks up while playing; ExecStopPost restores the saved values."""
     try:
-        saved=json.loads(TUNING_STATE.read_text())
-    except (OSError,ValueError):
-        saved={}
-    if not isinstance(saved,dict):
-        saved={}
-    # With ondemand the firmware lowers the ARM, core and SDRAM clocks while the CPUs are idle;
-    # performance keeps them at their maximum in every profile.
+        saved = read_tuning_state()
+    except (OSError, ValueError) as error:
+        print(f"[tuning] could not load original settings: {error}", file=sys.stderr, flush=True)
+        return
     if os.environ.get("PINDI_CPU_GOVERNOR")!="0":
         for path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor")):
             try:
@@ -305,27 +326,22 @@ def apply_player_tuning():
                     tune_sysfs(saved,path,rps)
         else:
             print(f"[tuning] ignoring PINDI_RPS_CPUS={rps!r}; expected a hex CPU mask such as e",file=sys.stderr,flush=True)
-    if saved:
-        try:
-            TUNING_STATE.write_text(json.dumps(saved))
-            print("[tuning] "+" ".join(f"{name}={Path(name).read_text().strip()}" for name in saved),
-                  file=sys.stderr,flush=True)
-        except OSError:
-            pass
+
 def restore_player_tuning():
-    try:
-        saved=json.loads(TUNING_STATE.read_text())
-    except (OSError,ValueError):
-        return
-    if not isinstance(saved,dict):
-        saved={}
-    for name,value in saved.items():
-        if name.startswith("/sys/") and isinstance(value,str):
-            try:
-                Path(name).write_text(value+"\n")
-            except OSError:
-                pass
-    TUNING_STATE.unlink(missing_ok=True)
+    saved = read_tuning_state()
+    pending = {}
+    for name, value in saved.items():
+        try:
+            Path(name).write_text(value + "\n")
+        except FileNotFoundError:
+            continue  # The device was unplugged.
+        except OSError as error:
+            print(f"[tuning] could not restore {name}: {error}", file=sys.stderr, flush=True)
+            pending[name] = value
+    if pending:
+        write_tuning_state(pending)
+    else:
+        TUNING_STATE.unlink(missing_ok=True)
 
 def service_main():
     saved=json.loads((ROOT/"selection.json").read_text())
@@ -349,6 +365,8 @@ def service_main():
         advanced=advanced_service(tools)
         if advanced:
             python="/usr/bin/python3"
+            # The systemd launcher owns the governor journal for this run.
+            env["PINDI_CPU_GOVERNOR"]="0"
             env["PINDI_ADVANCED_RUNTIME"]=str(ADVANCED_RUNTIME)
             os.execve(python,[python,str(advanced),source],env)
     env["PINDI_BANDWIDTH"]="low" if profile=="performance" else "high"

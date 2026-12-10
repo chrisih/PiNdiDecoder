@@ -214,8 +214,8 @@ close to saturation at high bitrates, and keep it only if `sdk_video_drops` or
 Gigabit adapter or the Pi 3B+'s built-in Gigabit port reaches roughly
 300 Mbit/s in practice. Full NDI 1080p needs most of that, so keep other USB
 devices (storage, cameras) idle during playback. HX streams need far less.
-`install.sh --wired-only` accepts any wired default route, including USB
-adapters.
+`install.sh --wired-only` checks for an IPv4 default route on a physical Ethernet interface with
+carrier, including USB adapters.
 
 **Cooling and power.** The firmware lowers the clocks on undervoltage (below
 about 4.63 V) and on high temperature. The Pi 3B+ also reduces the ARM clock
@@ -223,9 +223,9 @@ from 1.4 to 1.2 GHz above its soft limit of 60 °C. Use the recommended 2.5 A
 power supply and a heatsink or fan. The web UI shows the ARM clock, the
 governor, and the current and since-boot limits from `vcgencmd get_throttled`
 (undervoltage, frequency capped, throttled, soft temperature limit). With good
-cooling, `install.sh --temp-soft-limit 60-70` writes `temp_soft_limit` to
-`/boot/firmware/config.txt` (only the Pi 3B+ uses it; the Raspberry Pi
-documentation warns that higher values can cause instability). Remove the
+cooling, for example, `install.sh --temp-soft-limit 65` writes `temp_soft_limit`
+to `/boot/firmware/config.txt` on a Pi 3B+ or 3A+. The accepted range is
+60–70 °C. Higher values can cause instability. [Raspberry Pi config.txt reference](https://www.raspberrypi.com/documentation/computers/config_txt.html#overclocking-options). Remove the
 `PiNdiDecoder thermal` block to return to the default.
 
 **GPU clocks.** The web UI also shows the VideoCore core, H.264 and ISP clocks

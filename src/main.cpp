@@ -14,6 +14,7 @@
 #include <map>
 #include <cstdlib>
 #include <unistd.h>
+#include <net/route.h>
 #include "display.hpp"
 #include "latency_stats.hpp"
 #include "ndi_bandwidth.h"
@@ -65,10 +66,12 @@ static std::string defaultRouteInterface() {
     std::getline(in,line);
     while(std::getline(in,line)) {
         std::istringstream fields(line);
-        std::string iface,destination,gateway,flags,refcnt,use;
+        std::string iface,destination,gateway,refcnt,use,mask;
+        unsigned flags=0;
         unsigned long metric=0;
-        if(fields>>iface>>destination>>gateway>>flags>>refcnt>>use>>metric &&
-           destination=="00000000" && metric<bestMetric) {
+        if(fields>>iface>>destination>>gateway>>std::hex>>flags>>std::dec>>refcnt>>use>>metric>>mask &&
+           destination=="00000000" && mask=="00000000" && (flags&RTF_UP) &&
+           !(flags&RTF_REJECT) && metric<bestMetric) {
             best=iface;
             bestMetric=metric;
         }

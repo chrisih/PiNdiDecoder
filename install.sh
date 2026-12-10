@@ -42,11 +42,25 @@ done
 [[ $(dpkg --print-architecture) == arm64 ]] || { echo "64-bit Raspberry Pi OS required"; exit 1; }
 . /etc/os-release
 [[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
+if [[ -n $temp_soft_limit ]]; then
+  model=$(tr -d '\0' < /proc/device-tree/model) || exit 1
+  case "$model" in
+    "Raspberry Pi 3 Model B Plus"*|"Raspberry Pi 3 Model A Plus"*) ;;
+    *) echo "--temp-soft-limit requires a Raspberry Pi 3B+ or 3A+; detected: $model" >&2; exit 1 ;;
+  esac
+fi
 if ((wired && !check)); then
   # Any wired default route counts, including USB Ethernet adapters (eth1, enx...).
   wired_route=0
   while read -r dev; do
-    [[ -e /sys/class/net/$dev/wireless || -e /sys/class/net/$dev/phy80211 ]] || wired_route=1
+    nic=/sys/class/net/$dev
+    # Tunnels and bridges may route through Wi-Fi. Only a physical Ethernet
+    # interface with carrier proves that a wired path will remain available.
+    if [[ -e $nic/device && ! -e $nic/wireless && ! -e $nic/phy80211 ]] &&
+       [[ $(cat "$nic/type") == 1 && $(cat "$nic/carrier" 2>/dev/null) == 1 ]]; then
+      wired_route=1
+      break
+    fi
   done < <(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
   ((wired_route)) || { echo "Connect wired Ethernet (eth0 or a USB adapter) before disabling radios."; exit 1; }
   read -r -p "Disable Wi-Fi and Bluetooth after reboot? [y/N] " answer
@@ -248,8 +262,6 @@ if [[ -n $temp_soft_limit ]]; then
   else
     printf '\n[all]\n# BEGIN PiNdiDecoder thermal\ntemp_soft_limit=%s\n# END PiNdiDecoder thermal\n' "$temp_soft_limit" | sudo tee -a "$cfg" >/dev/null
   fi
-  model=$(tr -d '\0' 2>/dev/null < /proc/device-tree/model || true)
-  [[ $model == *"3 Model B Plus"* ]] || echo "Note: only the Raspberry Pi 3B+ uses temp_soft_limit; detected: ${model:-unknown}."
   echo "temp_soft_limit=$temp_soft_limit takes effect after reboot. Above 60 °C it can cause instability without good cooling. Backup: $cfg.pindi-backup"
 fi
 # Install the network controller and publish its API via DNS-SD.
