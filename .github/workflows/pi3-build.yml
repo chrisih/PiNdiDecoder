@@ -70,7 +70,7 @@ jobs:
             cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp
             mkdir -p dist/advanced-speedhq
             cp experiments/sdk-isp/player.cpp dist/advanced-speedhq/isp.cpp
-            cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp src/rt_priority.h dist/advanced-speedhq/
+            cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp src/ndi_bandwidth.h src/rt_priority.h dist/advanced-speedhq/
             tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
           '
       - uses: actions/upload-artifact@v4

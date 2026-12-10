@@ -122,6 +122,7 @@ newer paths are opt-in and selected with environment variables of the service:
 | `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
 | `PINDI_FULL_NDI_PLAYER` | `isp` (default), `standard`, `speedhq` | The ISP uses NV12 (4:2:0). Select `standard` to bypass it. `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
 | `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
+| `PINDI_ISP_DEPTH` | `3` (default), `2`, `1` | Frames the ISP player queues before it shows the first ISP result. Each step below 3 can show the picture up to one frame (33 ms at 30 fps) earlier, but leaves the ISP less slack. If the ISP does not return a frame within 2 s, the player exits and the service continues with the standard player. Compare `age_p50_ms` and `display_fps` before keeping a lower value. |
 
 Unknown values are ignored with a warning in the journal, and the service logs
 the active selection at start (`[advanced] playback paths: ...`). Set the
@@ -199,6 +200,7 @@ systemd drop-in as shown in [Optional playback paths](#optional-playback-paths).
 | `PINDI_CPU_GOVERNOR` | enabled | Sets the `performance` CPU governor. With the default `ondemand` governor the firmware lowers the ARM, core and SDRAM clocks while the CPUs are idle. `0` keeps the system governor. |
 | `PINDI_RT_PRIORITY` | `10` | `SCHED_FIFO` priority (1–49) of the HDMI presentation threads (standard player, SpeedHQ player, both DMA-BUF outputs). Decoding and network threads keep normal scheduling. The ISP player receives and presents in one thread and also keeps normal scheduling. `0` disables it. If the kernel refuses real-time scheduling, the player logs it and continues. |
 | `PINDI_RPS_CPUS` | unset | Hexadecimal CPU mask for Receive Packet Steering on all network interfaces except `lo`, for example `e` for CPUs 1–3. USB and network interrupts are handled on CPU0; RPS moves the packet processing to the other cores. |
+| `PINDI_VIDEO_ONLY` | enabled | With an NDI 6.4 or later runtime, the video receivers of all players request a video-only stream (video and metadata, no audio). HDMI audio has its own audio-only receiver, so the video connection no longer carries a second copy of the audio. With an older runtime the players log `video-only receive needs NDI 6.4` and keep the combined stream. `0` keeps the combined stream. |
 
 The `fps=` lines of the standard player (`--diag`) report the network
 interface of the default route (override with `PINDI_NET_IFACE`), its receive
@@ -226,6 +228,17 @@ cooling, `install.sh --temp-soft-limit 60-70` writes `temp_soft_limit` to
 documentation warns that higher values can cause instability). Remove the
 `PiNdiDecoder thermal` block to return to the default.
 
+**GPU clocks.** The web UI also shows the VideoCore core, H.264 and ISP clocks
+(`vcgencmd measure_clock`; `0` means the block is idle). The firmware raises
+them to the turbo values (400 MHz on the Pi 3) only while the ARM is busy, which
+the `performance` governor ensures. On a Pi 3 with Bluetooth the serial console
+uses the mini UART, whose baud rate follows the core clock, so `enable_uart=1`
+in `config.txt` implies `core_freq=250` (unless `force_turbo=1`). The web UI
+shows a note in that case. If the serial console is not needed, remove
+`enable_uart=1`; otherwise `dtoverlay=disable-bt` moves the console to the
+PL011 UART and frees the core clock (`dtoverlay=miniuart-bt` does not, because
+Bluetooth on the mini UART needs a fixed core clock as well).
+
 **Overclocking** is not applied by PiNdiDecoder. Consider it only when the
 web UI shows no limits and the CPU is still saturated. The documented defaults
 are:
@@ -237,7 +250,49 @@ are:
 
 Raise values in small steps, keep `force_turbo=0`, and check stability and
 `vcgencmd get_throttled` under load. Combining `force_turbo=1` with
-`over_voltage` sets a permanent warranty bit.
+`over_voltage` sets a permanent warranty bit. The Advanced SDK's
+`ndi-benchmark` (in its `bin/` directory) decodes one 1080p stream per core
+without networking and reports how many the CPU handles in real time; use it to
+compare clock and cooling settings without a sender.
+
+**NDI SDK version.** Use NDI 6.4 or later on the Pi: it adds the video-only
+receive mode and fixes a crash from unaligned memory accesses on some ARM
+platforms and clock drift on Linux.
+
+### NDI configuration file
+
+If `/etc/pindi/ndi-config.v1.json` exists, the player service and the source
+search set `NDI_CONFIG_DIR=/etc/pindi` for all players, unless the variable is
+already set. Without the file the SDK reads `$HOME/.ndi/ndi-config.v1.json`
+(for the root service `/root/.ndi/`). Create the file as root and restart the
+player service after each change. Example:
+
+```json
+{
+  "ndi": {
+    "adapters": { "allowed": ["192.168.1.50"] },
+    "rudp": { "recv": { "enable": true } },
+    "vendor": { "name": "Example", "id": "your-vendor-id" }
+  }
+}
+```
+
+- `adapters.allowed` binds NDI to the listed local addresses, for example the
+  USB Ethernet adapter, so that discovery and video do not use Wi-Fi. Give that
+  interface a fixed address or a DHCP reservation; NDI might fail to work if a
+  listed address does not exist.
+- Reliable UDP (`rudp`) is the default transport and the one NDI recommends.
+  To compare transports, disable it with `"rudp": { "recv": { "enable": false } }`;
+  the receiver then uses multi-TCP, and additionally with
+  `"tcp": { "recv": { "enable": false } }` unicast UDP. Compare
+  `sdk_video_drops`, `display_fps`, `age_p95_ms` and `irq_cpu_max_pct` over
+  several minutes, and return to the default unless another transport is
+  clearly better on your network.
+- `vendor` is only needed for the Advanced SDK. Without a vendor ID from NDI
+  (licensing@ndi.video), receiving compressed HX or SpeedHQ streams in
+  passthrough stops after 30 minutes per process. The Quality service then
+  falls back to the standard player (HX Low for HX sources, and the web UI
+  reports a suspected evaluation expiry). Omit the block otherwise.
 
 ### TV remote over HDMI-CEC
 
@@ -283,8 +338,9 @@ The installer lets you review the vendor license for each archive, builds the
 Advanced receiver locally and installs its library separately.
 Rebuild an existing Advanced receiver with the release installer to enable the
 fast connection-aware stall detection, the real-time presentation thread and the
-decoder timing of the in-process HX pipeline, and the real-time presentation of
-the SpeedHQ player. The Web UI update installs the supervisor
+decoder timing of the in-process HX pipeline, the real-time presentation of the
+SpeedHQ player, video-only receive in all Advanced players and
+`PINDI_ISP_DEPTH`. The Web UI update installs the supervisor
 and output modules, while the locally linked receiver is built by the installer.
 
 ```sh

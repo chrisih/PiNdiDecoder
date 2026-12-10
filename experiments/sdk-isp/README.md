@@ -14,3 +14,9 @@ The test logs confirmed presentations and cumulative SDK counters.
 The age summary measures SDK handoff to completed presentation using timestamps copied by V4L2. Compare age_samples to shown to check timestamp coverage.
 
 Advanced installs build this player for the Quality profile. The supervisor passes `--continuous` for normal playback and falls back to the standard player on failure.
+
+`PINDI_ISP_DEPTH` (1–3, default 3) sets how many input frames are queued before
+the first ISP result is shown. Lower values can show each picture up to one
+frame interval earlier per step. A depth that the ISP cannot sustain ends in the
+2-second dequeue timeout and the fallback to the standard player. The player
+logs the active depth as `[isp] pipeline depth N`.

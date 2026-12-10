@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "display.hpp"
 #include "latency_stats.hpp"
+#include "ndi_bandwidth.h"
 #include "rt_priority.h"
 #include <thread>
 #include <mutex>
@@ -419,7 +420,7 @@ int main(int argc, char** argv) {
                 NDIlib_recv_create_v3_t settings{};
                 settings.source_to_connect_to = sources[i];
                 settings.color_format = NDIlib_recv_color_format_fastest;
-                settings.bandwidth = NDIlib_recv_bandwidth_highest;
+                bool highBandwidth = true;
                 if (auto mode=std::getenv("PINDI_COLOR")) {
                     std::string color(mode);
                     if(color=="uyvy") settings.color_format=NDIlib_recv_color_format_UYVY_BGRA;
@@ -430,10 +431,11 @@ int main(int argc, char** argv) {
                 }
                 if (auto mode=std::getenv("PINDI_BANDWIDTH")) {
                     std::string bandwidth(mode);
-                    if(bandwidth=="low") settings.bandwidth=NDIlib_recv_bandwidth_lowest;
+                    if(bandwidth=="low") highBandwidth=false;
                     else if(bandwidth!="high") { std::cerr<<"Invalid PINDI_BANDWIDTH\n"; break; }
                     std::cout<<"[recv] bandwidth="<<bandwidth<<'\n';
                 }
+                settings.bandwidth = pindi_video_bandwidth(highBandwidth);
                 settings.allow_video_fields = false;
                 receiver = NDIlib_recv_create_v3(&settings);
                 break;

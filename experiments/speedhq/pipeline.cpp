@@ -7,6 +7,7 @@ extern "C" {
 #include "display.hpp"
 #include "fast_copy.hpp"
 #include "latency_stats.hpp"
+#include "ndi_bandwidth.h"
 #include "rt_priority.h"
 #include <chrono>
 #include <csignal>
@@ -328,7 +329,7 @@ int main(int argc,char** argv) {
                 NDIlib_recv_create_v3_t options{};
                 options.source_to_connect_to=sources[i];
                 options.color_format=static_cast<NDIlib_recv_color_format_e>(NDIlib_recv_color_format_ex_compressed_v2);
-                options.bandwidth=NDIlib_recv_bandwidth_highest;
+                options.bandwidth=pindi_video_bandwidth(true);
                 options.allow_video_fields=true;
                 receiver=NDIlib_recv_create_v4(&options,nullptr);
                 break;

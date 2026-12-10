@@ -48,6 +48,21 @@ WantedBy=multi-user.target
 """
 def ctl(*args,check=True):
     return subprocess.run(["systemctl",*args],check=check,timeout=20,capture_output=True,text=True)
+_uart_core_lock=None
+def core_clock_locked_by_uart():
+    """enable_uart=1 with the mini UART as primary UART (Pi 3 default with Bluetooth) implies core_freq=250 unless force_turbo=1."""
+    global _uart_core_lock
+    if _uart_core_lock is None:
+        _uart_core_lock=False
+        try:
+            model=Path("/proc/device-tree/model").read_text(errors="replace")
+            primary=Path("/proc/device-tree/aliases/serial0").read_bytes().rstrip(b"\0")
+            if "Raspberry Pi 3" in model and primary.endswith(b"@7e215040"):
+                config=lambda key:subprocess.run(["vcgencmd","get_config",key],capture_output=True,text=True,timeout=2,check=True).stdout.strip()
+                _uart_core_lock=config("enable_uart")=="enable_uart=1" and config("force_turbo")!="force_turbo=1"
+        except (OSError,subprocess.SubprocessError):
+            pass
+    return _uart_core_lock
 def active():
     return ctl("is-active","--quiet",SERVICE,check=False).returncode==0
 def live_status():
@@ -93,11 +108,14 @@ def live_status():
         result["limits_since_boot"]=[name for bit,name in names if flags&(1<<(bit+16))]
     except (OSError,ValueError,IndexError,subprocess.SubprocessError):
         pass
-    try:
-        p=subprocess.run(["vcgencmd","measure_clock","arm"],capture_output=True,text=True,timeout=2,check=True)
-        result["arm_mhz"]=round(int(p.stdout.strip().split("=",1)[1])/1e6)
-    except (OSError,ValueError,IndexError,subprocess.SubprocessError):
-        pass
+    for block in ("arm","core","h264","isp"):
+        try:
+            p=subprocess.run(["vcgencmd","measure_clock",block],capture_output=True,text=True,timeout=2,check=True)
+            result[block+"_mhz"]=round(int(p.stdout.strip().split("=",1)[1])/1e6)
+        except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+            pass
+    if core_clock_locked_by_uart():
+        result["uart_core_lock"]=True
     try:
         result["governor"]=Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").read_text().strip()
     except OSError:
@@ -133,8 +151,14 @@ def start_player(source,profile):
     tmp.write_text(json.dumps(state))
     tmp.replace(ROOT/"selection.json")
     ctl("restart",SERVICE)
+NDI_CONFIG=Path("/etc/pindi/ndi-config.v1.json")
+def ndi_env():
+    env=os.environ.copy()
+    if "NDI_CONFIG_DIR" not in env and NDI_CONFIG.is_file():
+        env["NDI_CONFIG_DIR"]=str(NDI_CONFIG.parent)
+    return env
 def discover_sources():
-    result=subprocess.run(["/usr/local/bin/pindi","--list"],capture_output=True,text=True,timeout=8,check=True)
+    result=subprocess.run(["/usr/local/bin/pindi","--list"],capture_output=True,text=True,timeout=8,check=True,env=ndi_env())
     return list(dict.fromkeys(source for source in result.stdout.splitlines() if source))
 
 
@@ -310,7 +334,7 @@ def service_main():
     if not isinstance(source,str) or not source or profile not in profiles:
         raise ValueError("Invalid selection")
     apply_player_tuning()
-    env=os.environ.copy()
+    env=ndi_env()
     tools=release_tools()
     if tools and audio_enabled() and env.get("PINDI_AUDIO")!="0":
         audio=tools/"pindi-hdmi-audio"
@@ -524,7 +548,7 @@ function plot(id,raw,unit,minScale){
  ctx.stroke();
 }
 function charts(a,m){plot("temperature",a.temperature,"°C",85);plot("cpu",m.cpu_pct,"%",100);plot("fps",m.display_fps,"fps",30)}
-async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),...(m.decode_p50_ms?["Decoder p50/p95: "+m.decode_p50_ms+" / "+m.decode_p95_ms+" ms"]:[]),"CPU (Prozess): "+(m.cpu_pct??"—")+" %",...(m.irq_cpu_max_pct?["IRQ-Last max.: "+(+m.irq_cpu_max_pct).toFixed(1)+" % (CPU "+m.irq_cpu+")"]:[]),"CPU-Takt: "+(a.arm_mhz??"—")+" MHz ("+(a.governor??"—")+")","Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Leistungsgrenzen jetzt: "+(a.limits_now===undefined?"—":a.limits_now.join(", ")||"keine"),"Leistungsgrenzen seit Boot: "+(a.limits_since_boot===undefined?"—":a.limits_since_boot.join(", ")||"keine"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");let input=document.getElementById("source");
+async function live(){let e=document.getElementById("live");try{let r=await fetch("/status");if(!r.ok)throw Error();let a=await r.json(),m=a.metrics||{};charts(a,m);e.textContent=["Dienst: "+a.service,"Lizenz: "+(a.license_status==="suspected"?"Ablauf vermutet (nicht bestätigt)":"Kein Ablaufverdacht"),"Wiedergabe: "+(a.fallback==="hx_low"?"HX Low":a.recovery==="dmabuf"?"DMA-BUF wiederhergestellt":m.output??"—"),"Empfang: "+(m.fps??"—")+" FPS","HDMI: "+(m.display_fps??"—")+" FPS","Latenz lokal p50/p95: "+(m.age_p50_ms??"—")+" / "+(m.age_p95_ms??"—")+" ms"+(m.age_kind==="estimate"?" (geschätzt)":""),...(m.decode_p50_ms?["Decoder p50/p95: "+m.decode_p50_ms+" / "+m.decode_p95_ms+" ms"]:[]),"CPU (Prozess): "+(m.cpu_pct??"—")+" %",...(m.irq_cpu_max_pct?["IRQ-Last max.: "+(+m.irq_cpu_max_pct).toFixed(1)+" % (CPU "+m.irq_cpu+")"]:[]),"CPU-Takt: "+(a.arm_mhz??"—")+" MHz ("+(a.governor??"—")+")",...(a.core_mhz!==undefined?["GPU-Takt Core/H.264/ISP: "+a.core_mhz+" / "+(a.h264_mhz??"—")+" / "+(a.isp_mhz??"—")+" MHz (0 = Block ruht)"]:[]),...(a.uart_core_lock?["Hinweis: enable_uart=1 hält den GPU-Core auf 250 MHz (siehe README)"]:[]),"Temperatur: "+(a.temperature??"—")+" °C","SDK-Verluste: "+(m.sdk_video_drops??"—"),"Warteschlange: "+(m.queue_video??"—"),"Neustarts: "+a.restarts,"Leistungsgrenzen jetzt: "+(a.limits_now===undefined?"—":a.limits_now.join(", ")||"keine"),"Leistungsgrenzen seit Boot: "+(a.limits_since_boot===undefined?"—":a.limits_since_boot.join(", ")||"keine"),"Hardware-Flags: "+(a.power_flags??"—")].join("\\n")}catch(x){charts({},{});e.textContent="Diagnose nicht verfügbar"}finally{setTimeout(live,3000)}}live();async function scan(){let s=document.getElementById("scan");s.textContent="Suche läuft…";try{let r=await fetch("/sources");if(!r.ok)throw Error();let a=await r.json();let d=document.getElementById("sources");let input=document.getElementById("source");
 d.replaceChildren(new Option("Quelle auswählen",""));
 for(const name of a)d.add(new Option(name,name));
 if(a.length===1 && !input.value)input.value=a[0];
