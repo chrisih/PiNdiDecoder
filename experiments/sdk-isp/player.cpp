@@ -1,4 +1,5 @@
 #include "direct_player.hpp"
+#include "ndi_bandwidth.h"
 #include <iostream>
 #include <charconv>
 #include <stdexcept>
@@ -92,11 +93,23 @@ int main(int argc,char** argv) try {
         if (result.ec!=std::errc{} || result.ptr!=end || seconds<1 || seconds>3600) return 2;
     }
     if ((argc!=2 && argc!=3) || !NDIlib_initialize()) return 2;
+    // Input frames queued before the first ISP result is taken; the displayed frame trails the
+    // newest input by up to depth-1 frames. 3 is the hardware-tested setting.
+    int depth=3;
+    if (const char* setting=std::getenv("PINDI_ISP_DEPTH"); setting && *setting) {
+        const auto end=setting+std::strlen(setting);
+        int value=0;
+        const auto result=std::from_chars(setting,end,value);
+        if (result.ec==std::errc{} && result.ptr==end && value>=2 && value<=3) depth=value;
+        else std::cerr<<"[isp] ignoring PINDI_ISP_DEPTH="<<setting<<"; expected 2 or 3\n";
+    }
+    std::cerr<<"[isp] pipeline depth "<<depth<<"\n";
     Isp isp;
     isp.setup(input,V4L2_PIX_FMT_UYVY,12);
     isp.setup(capture,V4L2_PIX_FMT_NV12,4);
     NDIlib_recv_create_v3_t settings{};
     settings.color_format=NDIlib_recv_color_format_UYVY_BGRA;
+    settings.bandwidth=pindi_video_bandwidth(true);
     settings.allow_video_fields=false;
     auto rx=NDIlib_recv_create_v3(&settings);
     if (!rx) return 1;
@@ -145,7 +158,7 @@ int main(int argc,char** argv) try {
         pending[i]=v;
         hold.release();
         if (++submitted==1) for (auto type:{input,capture}) control(isp.fd,VIDIOC_STREAMON,&type);
-        if (submitted<3) continue;
+        if (submitted<static_cast<uint64_t>(depth)) continue;
         v4l2_plane out{};
         auto captured=isp.dequeue(capture,out);
         auto index=captured.index;

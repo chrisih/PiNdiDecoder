@@ -190,6 +190,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
     age_lock = threading.Lock()
     age_samples = []
     measured_ages = []
+    decode_samples = []
     frame_period_ms = 1000 / 30
 
     def frame_status(line):
@@ -201,11 +202,18 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             if len(parts) >= 4:
                 try:
                     age_us = int(parts[3])
-                    if age_us >= 0:
-                        with age_lock:
-                            measured_ages.append(age_us / 1000.0)
                 except ValueError:
-                    pass
+                    age_us = -1
+                # Only the in-process V4L2 pipeline reports the decoder time (OUTPUT QBUF to CAPTURE DQBUF).
+                try:
+                    decode_us = int(parts[4]) if len(parts) >= 5 else -1
+                except ValueError:
+                    decode_us = -1
+                with age_lock:
+                    if age_us >= 0:
+                        measured_ages.append(age_us / 1000.0)
+                    if decode_us >= 0:
+                        decode_samples.append(decode_us / 1000.0)
 
     def receiver_status(line):
         nonlocal receiver_sample
@@ -410,6 +418,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             with age_lock:
                 m_ages, measured_ages[:] = list(measured_ages), []
                 e_ages, age_samples[:] = list(age_samples), []
+                d_times, decode_samples[:] = list(decode_samples), []
             in_flight_str = f"in_flight={metrics['in_flight']} " if "in_flight" in metrics else ""
             if m_ages:
                 age = (f"age_p50_ms={percentile(m_ages, 0.5):.1f} age_p95_ms={percentile(m_ages, 0.95):.1f} "
@@ -419,6 +428,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                        f"age_kind=estimate {in_flight_str}")
             else:
                 age = ""
+            if d_times:
+                age += f"decode_p50_ms={percentile(d_times, 0.5):.1f} decode_p95_ms={percentile(d_times, 0.95):.1f} "
             print(f"fps={(received-last_received)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
                   f"cpu_pct={cpu_pct:.1f} "
                   f"sdk_video_drops={metrics['sdk_video_drops']} queue_video={metrics['queue_video']} "

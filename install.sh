@@ -8,16 +8,22 @@ artifact=""
 standard_sdk=""
 advanced_sdk=""
 check=0
+temp_soft_limit=""
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 usage() {
   echo "Usage: bash install.sh [--standard-sdk ARCHIVE_OR_DIR] [--advanced-sdk ARCHIVE_OR_DIR]"
   echo "                       [--artifact FILE] [--check] [--wired-only] [--ram-logs] [--hardware-watchdog]"
+  echo "                       [--temp-soft-limit 60-70]"
 }
 while (($#)); do
   case "$1" in
     --ram-logs) ram_logs=1; shift ;;
     --hardware-watchdog) hw_watchdog=1; shift ;;
     --wired-only) wired=1; shift ;;
+    --temp-soft-limit)
+      (($# >= 2)) && [[ $2 =~ ^(6[0-9]|70)$ ]] || { usage; exit 2; }
+      temp_soft_limit=$2
+      shift 2 ;;
     --artifact|--standard-sdk|--advanced-sdk)
       (($# >= 2)) || { usage; exit 2; }
       path=$(realpath -e -- "$2")
@@ -36,8 +42,27 @@ done
 [[ $(dpkg --print-architecture) == arm64 ]] || { echo "64-bit Raspberry Pi OS required"; exit 1; }
 . /etc/os-release
 [[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
+if [[ -n $temp_soft_limit ]]; then
+  model=$(tr -d '\0' < /proc/device-tree/model) || exit 1
+  case "$model" in
+    "Raspberry Pi 3 Model B Plus"*|"Raspberry Pi 3 Model A Plus"*) ;;
+    *) echo "--temp-soft-limit requires a Raspberry Pi 3B+ or 3A+; detected: $model" >&2; exit 1 ;;
+  esac
+fi
 if ((wired && !check)); then
-  ip -4 route show default | grep -q 'dev eth0' || { echo "Connect Ethernet (eth0) before disabling radios."; exit 1; }
+  # Any wired default route counts, including USB Ethernet adapters (eth1, enx...).
+  wired_route=0
+  while read -r dev; do
+    nic=/sys/class/net/$dev
+    # Tunnels and bridges may route through Wi-Fi. Only a physical Ethernet
+    # interface with carrier proves that a wired path will remain available.
+    if [[ -e $nic/device && ! -e $nic/wireless && ! -e $nic/phy80211 ]] &&
+       [[ $(cat "$nic/type") == 1 && $(cat "$nic/carrier" 2>/dev/null) == 1 ]]; then
+      wired_route=1
+      break
+    fi
+  done < <(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
+  ((wired_route)) || { echo "Connect wired Ethernet (eth0 or a USB adapter) before disabling radios."; exit 1; }
   read -r -p "Disable Wi-Fi and Bluetooth after reboot? [y/N] " answer
   [[ $answer == y || $answer == Y ]] || exit 1
 fi
@@ -227,6 +252,17 @@ if ((wired)); then
     printf '\n[all]\n# BEGIN PiNdiDecoder radios\ndtoverlay=disable-wifi\ndtoverlay=disable-bt\n# END PiNdiDecoder radios\n' | sudo tee -a "$cfg" >/dev/null
   fi
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
+fi
+if [[ -n $temp_soft_limit ]]; then
+  cfg=/boot/firmware/config.txt
+  test -f "$cfg"
+  sudo cp -an "$cfg" "$cfg.pindi-backup"
+  if grep -q '^# BEGIN PiNdiDecoder thermal$' "$cfg"; then
+    sudo sed -i "/^# BEGIN PiNdiDecoder thermal\$/,/^# END PiNdiDecoder thermal\$/s/^temp_soft_limit=.*/temp_soft_limit=$temp_soft_limit/" "$cfg"
+  else
+    printf '\n[all]\n# BEGIN PiNdiDecoder thermal\ntemp_soft_limit=%s\n# END PiNdiDecoder thermal\n' "$temp_soft_limit" | sudo tee -a "$cfg" >/dev/null
+  fi
+  echo "temp_soft_limit=$temp_soft_limit takes effect after reboot. Above 60 °C it can cause instability without good cooling. Backup: $cfg.pindi-backup"
 fi
 # Install the network controller and publish its API via DNS-SD.
 install_atomic 755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui

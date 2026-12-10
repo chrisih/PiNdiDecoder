@@ -2,6 +2,7 @@
 #include <Processing.NDI.Lib.h>
 #include <Processing.NDI.Advanced.h>
 #include "fast_copy.hpp"
+#include "rt_priority.h"
 #include <drm.h>
 #include <drm_fourcc.h>
 #include <drm_mode.h>
@@ -483,7 +484,16 @@ class V4l2DrmPipeline {
 		int slot = -1;
 		uint32_t fb = 0;
 		int64_t rxUs = 0;
+		int64_t decodeUs = -1;
 	};
+
+	// Decode thread only: OUTPUT queue time per access unit, keyed by its V4L2 timestamp.
+	struct InFlightAu {
+		int64_t rxUs = 0;
+		int64_t queuedUs = 0;
+	};
+	static constexpr size_t kMaxInFlight = 64;
+	std::deque<InFlightAu> inFlight_;
 
 	int v4lFd_ = -1;
 	int wakeFd_ = -1;
@@ -688,6 +698,7 @@ class V4l2DrmPipeline {
 	}
 
 	void presenterLoop() {
+		pindi_rt_presentation_thread("[dmabuf]");
 		const uint64_t frameNs = uint64_t(rateD_) * 1000000000ULL / rateN_;
 		uint64_t origin = 0, segFrames = 0, lastEnd = 0;
 		std::unique_lock<std::mutex> lock(presentMutex_);
@@ -728,8 +739,8 @@ class V4l2DrmPipeline {
 			activeSlot_ = item.slot;
 			const uint64_t n = ++framesPresented_;
 			const int64_t ageUs = item.rxUs > 0 ? std::max<int64_t>(0, doneSteadyUs - item.rxUs) : -1;
-			std::fprintf(stderr, "DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRId64 "\n",
-						 n, lastEnd ? (endNs - lastEnd) : uint64_t(0), endNs - startNs, ageUs);
+			std::fprintf(stderr, "DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRId64 ",%" PRId64 "\n",
+						 n, lastEnd ? (endNs - lastEnd) : uint64_t(0), endNs - startNs, ageUs, item.decodeUs);
 			lastEnd = endNs;
 			wakeDecode();
 		}
@@ -801,10 +812,13 @@ class V4l2DrmPipeline {
 				b.m.planes = &plane;
 				b.timestamp.tv_sec = static_cast<time_t>(rxUs / 1000000);
 				b.timestamp.tv_usec = static_cast<suseconds_t>(rxUs % 1000000);
+				const int64_t queuedUs = steadyUs(Clock::now());
 				if (ioctl(v4lFd_, VIDIOC_QBUF, &b) < 0) {
 					failWith(1, "VIDIOC_QBUF(OUTPUT) failed");
 					return;
 				}
+				inFlight_.push_back(InFlightAu{rxUs, queuedUs});
+				if (inFlight_.size() > kMaxInFlight) inFlight_.pop_front();
 				++submittedCount_;
 			}
 
@@ -835,6 +849,7 @@ class V4l2DrmPipeline {
 					failWith(1, "VIDIOC_DQBUF(CAPTURE) failed");
 					return;
 				}
+				const int64_t dequeuedUs = steadyUs(Clock::now());
 				if ((b.flags & V4L2_BUF_FLAG_ERROR) || plane.bytesused == 0) {
 					if (!(b.flags & V4L2_BUF_FLAG_LAST)) queueCaptureIndex(static_cast<int>(b.index));
 					continue;
@@ -859,6 +874,14 @@ class V4l2DrmPipeline {
 				}
 				const int64_t rxUs = static_cast<int64_t>(b.timestamp.tv_sec) * 1000000 +
 									 static_cast<int64_t>(b.timestamp.tv_usec);
+				int64_t decodeUs = -1;
+				for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
+					if (it->rxUs == rxUs) {
+						decodeUs = std::max<int64_t>(0, dequeuedUs - it->queuedUs);
+						inFlight_.erase(it);
+						break;
+					}
+				}
 				int superseded = -1;
 				{
 					std::lock_guard<std::mutex> lock(presentMutex_);
@@ -866,7 +889,7 @@ class V4l2DrmPipeline {
 						superseded = mailbox_.slot;
 						++droppedStale_;
 					}
-					mailbox_ = PresentItem{static_cast<int>(b.index), fb, rxUs};
+					mailbox_ = PresentItem{static_cast<int>(b.index), fb, rxUs, decodeUs};
 				}
 				if (superseded >= 0 && !queueCaptureIndex(superseded)) {
 					failWith(1, "failed to requeue superseded capture buffer");
