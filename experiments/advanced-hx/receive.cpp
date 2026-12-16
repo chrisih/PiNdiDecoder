@@ -197,6 +197,7 @@ static bool waitForHandoffGo() {
 }
 
 static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm, bool hevc) {
+    const bool detectHevc=std::getenv("PINDI_HX_DETECT_HEVC")!=nullptr;
     const bool service=directDrm || std::getenv("PINDI_HX_SERVICE")!=nullptr;
     // Older queued packets are discarded and playback restarts at the next keyframe.
     const auto budget=std::chrono::milliseconds(envLong("PINDI_HX_MAX_QUEUE_MS",100,20,2000));
@@ -285,11 +286,19 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
         const unsigned fourcc=unsigned(video.FourCC);
         const bool progressive=video.frame_format_type==NDIlib_frame_format_type_progressive;
         const bool passthrough=!isSpeedhq(fourcc) && progressive;
-        if(!formatReported || !passthrough) {
+        const bool routeHevc=detectHevc && !hevc &&
+            (fourcc==NDIlib_FourCC_video_type_ex_HEVC_highest_bandwidth ||
+             fourcc==NDIlib_FourCC_video_type_ex_HEVC_lowest_bandwidth);
+        if(!formatReported || !passthrough || routeHevc) {
             formatReported=true;
             std::fprintf(stderr,"source_format fourcc=%s width=%d height=%d rate=%d/%d progressive=%d\n",
                 fourccText(fourcc).c_str(),video.xres,video.yres,video.frame_rate_N,video.frame_rate_D,int(progressive));
             std::fflush(stderr);
+        }
+        if(routeHevc) {
+            NDIlib_recv_free_video_v2(receiver,&video);
+            status=3;
+            break;
         }
         if(!passthrough) {
             // Full NDI and interlaced sources are handed back to the supervisor for another player.
@@ -369,7 +378,7 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
                             startResync(now,"queue_full",1);
                             break;
                         case PacketWriter::Result::failed:
-                            std::fprintf(stderr,"H.264 downstream closed\n");
+                            std::fprintf(stderr,"%s downstream closed\n",hevc?"HEVC":"H.264");
                             status=1;
                             break;
                         }
@@ -427,7 +436,7 @@ int main(int argc,char** argv) {
             if(std::strcmp(sourceName,sources[i].p_ndi_name)) continue;
             NDIlib_recv_create_v3_t options{};
             options.source_to_connect_to=sources[i];
-            options.color_format=static_cast<NDIlib_recv_color_format_e>(hevc?NDIlib_recv_color_format_ex_compressed_v4:NDIlib_recv_color_format_ex_compressed_v3);
+            options.color_format=static_cast<NDIlib_recv_color_format_e>((hevc || std::getenv("PINDI_HX_DETECT_HEVC"))?NDIlib_recv_color_format_ex_compressed_v4:NDIlib_recv_color_format_ex_compressed_v3);
             options.bandwidth=pindi_video_bandwidth(true);
             options.allow_video_fields=true;
             receiver=NDIlib_recv_create_v4(&options,nullptr);

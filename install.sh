@@ -183,6 +183,17 @@ if [[ -n $advanced_sdk ]]; then
     g++ -std=c++17 -O3 -mcpu="$cpu" -pthread "${hx_includes[@]}" -isystem "$(dirname "$header")" \
       "$isp_source" "$stage/libndi_advanced.so.6" $hx_drm_flags -Wl,-rpath,'$ORIGIN' -o "$stage/pindi-sdk-isp"
   fi
+  # Build the HEVC player against local Raspberry Pi FFmpeg libraries.
+  hevc_source="$tmp/player/advanced-speedhq/hevc.cpp"
+  if [[ ! -f $hevc_source ]]; then hevc_source="$script_dir/experiments/advanced-hx/hevc.cpp"; fi
+  if [[ $package_model == pi4b && -f $hevc_source ]] &&
+     hevc_flags=$(pkg-config --cflags --libs libdrm libavcodec libavutil); then
+    if ! g++ -std=c++17 -O3 -DNDEBUG -mcpu="$cpu" -pthread "${hx_includes[@]}" \
+      -isystem "$(dirname "$header")" "$hevc_source" $hevc_flags -o "$stage/pindi-hevc-test"; then
+      echo "Warning: HEVC DRM player could not be built." >&2
+      rm -f "$stage/pindi-hevc-test"
+    fi
+  fi
   # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
   speedhq_dir="$tmp/player/advanced-speedhq"
   if [[ ! -f $speedhq_dir/pipeline.cpp ]]; then speedhq_dir=""; fi
@@ -234,6 +245,9 @@ if [[ -n $stage ]]; then
   sudo install -d -m755 /opt/pindi-advanced
   install_atomic 644 "$stage/libndi_advanced.so.6" /opt/pindi-advanced/libndi_advanced.so.6
   install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
+  if [[ -f $stage/pindi-hevc-test ]]; then
+    install_atomic 755 "$stage/pindi-hevc-test" /opt/pindi-advanced/pindi-hevc-test
+  fi
   if [[ -f $stage/pindi-sdk-isp ]]; then
     install_atomic 755 "$stage/pindi-sdk-isp" /opt/pindi-advanced/pindi-sdk-isp
   fi

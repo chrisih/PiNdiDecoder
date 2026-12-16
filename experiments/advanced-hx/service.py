@@ -133,6 +133,28 @@ class SuspectedLicenseExpiry(LowBandwidthFallback):
     pass
 
 
+class HevcSource(Exception):
+    """The source delivers compressed HEVC rather than H.264."""
+
+
+def hevc_player_available():
+    if os.environ.get("PINDI_HEVC") == "0" or os.environ.get("PINDI_DMABUF") == "0":
+        return False
+    if not os.access(BUNDLE / "pindi-hevc-test", os.X_OK):
+        return False
+    for node in Path("/sys/class/video4linux").glob("video*"):
+        try:
+            if node.joinpath("name").read_text().strip() == "rpi-hevc-dec" and os.access(
+                    Path("/dev") / node.name, os.R_OK | os.W_OK):
+                result = subprocess.run([BUNDLE / "pindi-hevc-test", "--check"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        timeout=2, env=dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE)))
+                return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 class FullNdiSource(Exception):
     """The source sends SpeedHQ (Full NDI), which the H.264 pipeline cannot pass through."""
 
@@ -197,6 +219,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
     ready = queue.Queue(maxsize=1)
     unsupported = threading.Event()
     full_ndi = threading.Event()
+    hevc_source = threading.Event()
     license_suspected = threading.Event()
     children = []
     receiver_sample = (0, 0, 0, 0.0)
@@ -266,7 +289,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             if "written" in stats and shown and (stale is not None or not is_dmabuf):
                 in_flight = pending_frames(stats["written"], shown, stale or 0)
                 metrics["in_flight"] = in_flight
-                if mode != "v4l2_dmabuf":
+                if mode not in ("v4l2_dmabuf", "hevc_dmabuf"):
                     with age_lock:
                         age_samples.append(stats.get("queue_age_ms", 0) + in_flight * frame_period_ms)
         else:
@@ -276,6 +299,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                 fields = dict(item.split("=", 1) for item in line.split()[1:] if "=" in item)
                 if fields.get("fourcc", "").upper().startswith("SHQ"):
                     full_ndi.set()
+                elif fields.get("fourcc", "").upper() == "HEVC" and mode != "hevc_dmabuf":
+                    hevc_source.set()
                 elif fields.get("progressive") == "0":
                     unsupported.set()
             elif line.startswith("unexpected frame "):
@@ -307,6 +332,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = str(BUNDLE)
     env["PINDI_HX_SERVICE"] = "1"
+    if mode == "hevc_dmabuf" or hevc_player_available():
+        env["PINDI_HX_DETECT_HEVC"] = "1"
     try:
         receiver_started = time.monotonic()
         if mode == "v4l2_dmabuf":
@@ -317,7 +344,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                               stdin=subprocess.PIPE if handoff is not None else subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=recv_env)
         else:
-            receiver = launch([BUNDLE / "pindi-advanced-hx-receive", source, "0"],
+            args = ["--hevc-pipe", source] if mode == "hevc_dmabuf" else [source, "0"]
+            receiver = launch([BUNDLE / "pindi-advanced-hx-receive", *args],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         receiver_thread = pump(receiver.stderr, receiver_status)
         deadline = time.monotonic() + 22
@@ -332,6 +360,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                 return 0
             if receiver.poll() is not None:
                 receiver_thread.join(timeout=1)
+            if hevc_source.is_set():
+                raise HevcSource()
             if full_ndi.is_set():
                 raise FullNdiSource("source sends Full NDI (SpeedHQ)")
             if unsupported.is_set():
@@ -349,6 +379,14 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
         if mode == "v4l2_dmabuf":
             renderer = receiver
             renderer_thread = receiver_thread
+        elif mode == "hevc_dmabuf":
+            try:
+                renderer = launch([BUNDLE / "pindi-hevc-test", numerator, denominator],
+                                  stdin=receiver.stdout, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, env=env)
+                renderer_thread = pump(renderer.stderr, direct_status)
+            finally:
+                receiver.stdout.close()
         else:
             decode_args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
                            "-fpsprobesize", "0", "-analyzeduration", "0", "-probesize", "32768",
@@ -429,6 +467,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                         reader.join(timeout=0.25)
                 if license_suspected.is_set():
                     raise SuspectedLicenseExpiry("evaluation expiry suspected; SDK license error not confirmed")
+                if hevc_source.is_set():
+                    raise HevcSource()
                 if full_ndi.is_set():
                     raise FullNdiSource("source switched to Full NDI (SpeedHQ)")
                 if unsupported.is_set():
@@ -611,7 +651,13 @@ def main():
         paths += " (PINDI_SPEEDHQ_THREADS is ignored without PINDI_FULL_NDI_PLAYER=speedhq)"
     print(f"[advanced] playback paths: {paths}", flush=True)
     try:
-        play_hx(source, pipeline)
+        try:
+            play_hx(source, pipeline)
+        except HevcSource:
+            try:
+                sys.exit(play(source, mode="hevc_dmabuf"))
+            except (OSError, RuntimeError, UnsupportedOutput) as error:
+                raise UnsupportedOutput(f"HEVC hardware path failed: {error}") from error
     except FullNdiSource as error:
         print(f"[advanced] {error}", flush=True)
         play_full_ndi(source, full_ndi_player, speedhq_threads)

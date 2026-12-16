@@ -18,10 +18,19 @@ monotonic SDK receipt time in microseconds), then the access unit bytes.
 The HEVC player imports DRM PRIME surfaces with their modifiers and retains
 the previous frame until the replacement's DRM out-fence signals.
 
-The HEVC log reports frame number, interval and SDK-to-fence age in
-microseconds. The H.264 DMABUF log uses nanoseconds for the interval
-and microseconds for age. Both omit sender, network and panel delay.
+Both players output DMABUF timing lines with presentation interval in
+nanoseconds and SDK-to-fence age in microseconds. The timings omit sender,
+network and panel delay.
 
-HEVC decodes and presents on one thread. H.264 has a separate presentation
-thread. The comparison measures these two pipelines. The managed service
-and the existing H.264 path do not opt into this experiment.
+The installer builds the HEVC player on Pi 4B when the local FFmpeg
+development libraries are available. Quality automatically picks it for
+an HEVC source if the player is installed and the rpi-hevc-dec device is
+accessible. Decode or DRM failures fall back to standard Quality playback.
+Set PINDI_HEVC=0 in the player service to disable this route. H.264 and
+Full NDI keep their existing routes. A player update through the web UI
+does not rebuild locally provisioned Advanced binaries.
+
+HEVC decodes and presents on one thread. H.264 uses a separate presentation
+thread. PINDI_HX_PACE=1 optionally spaces early atomic presentations when
+HDMI runs at twice the source frame rate. The same age budget applies to
+both hardware paths. Evaluate pacing with the actual sender and screen.

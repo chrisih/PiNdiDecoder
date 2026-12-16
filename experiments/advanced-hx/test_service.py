@@ -58,6 +58,23 @@ class HxRouting(unittest.TestCase):
             play.assert_called_once_with("camera", mode="v4l2_dmabuf")
 
 
+    def test_quality_routes_detected_hevc_and_falls_back_on_decoder_error(self):
+        with patch.object(service.sys, "argv", ["service.py", "camera"]), \
+             patch.object(service, "enable_performance_governor"), \
+             patch.object(service, "play_hx", side_effect=service.HevcSource()), \
+             patch.object(service, "play", side_effect=RuntimeError("DRM import")) as play, \
+             patch.object(service, "exec_standard_player") as fallback:
+            service.main()
+        play.assert_called_once_with("camera", mode="hevc_dmabuf")
+        fallback.assert_called_once_with(["--diag", "--hwdec", "--play", "camera"], "high")
+
+    def test_hevc_opt_out_does_not_probe_devices(self):
+        os.environ["PINDI_HEVC"] = "0"
+        with patch.object(Path, "glob") as probe:
+            self.assertFalse(service.hevc_player_available())
+        probe.assert_not_called()
+
+
 class QueueAccounting(unittest.TestCase):
     def test_replaced_frames_leave_pipeline(self):
         self.assertEqual(service.pending_frames(106, 100, 5), 1)

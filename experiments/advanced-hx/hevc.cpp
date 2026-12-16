@@ -81,6 +81,7 @@ struct Player {
     hx_direct::DrmNv12Output hdmi;
     Framebuffer current, next;
     unsigned shown = 0;
+    uint64_t frameNs = 0;
     int64_t last = 0;
     ~Player() {
         hdmi.disablePlane();
@@ -100,10 +101,21 @@ struct Player {
             if (rc < 0 || frame->format != AV_PIX_FMT_DRM_PRIME ||
                 frame->width != 1920 || frame->height != 1080 ||
                 frame->pts == AV_NOPTS_VALUE ||
-                !next.import(hdmi.fd(), *frame) || !hdmi.present(next.id)) return false;
+                !next.import(hdmi.fd(), *frame)) return false;
+            const auto now = hx_direct::monotonicNs();
+            if (hdmi.pacePairs() && shown >= 10) {
+                const uint64_t earliest = static_cast<uint64_t>(last) * 1000 + frameNs / 2 + 500000;
+                const auto age = hx_direct::steadyUs(hx_direct::Clock::now()) - frame->pts;
+                if (now < earliest && age >= 0 &&
+                    static_cast<uint64_t>(age) * 1000 + earliest - now <= frameNs + 1000000)
+                    hx_direct::sleepUntilNs(earliest);
+            }
+            const auto before = hx_direct::monotonicNs();
+            if (!hdmi.present(next.id)) return false;
             const auto done = hx_direct::steadyUs(hx_direct::Clock::now());
-            std::fprintf(stderr, "HEVC,%u,%lld,%lld\n", ++shown,
-                static_cast<long long>(last ? done-last : 0),
+            std::fprintf(stderr, "DMABUF,%u,%lld,%llu,%lld,-1,0\n", ++shown,
+                static_cast<long long>(last ? (done-last)*1000 : 0),
+                static_cast<unsigned long long>(hx_direct::monotonicNs()-before),
                 static_cast<long long>(done-frame->pts));
             last = done;
             current.reset();
@@ -117,6 +129,16 @@ struct Player {
 }
 
 int main(int argc, char** argv) {
+    const auto* decoder = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    if (argc == 2 && std::strcmp(argv[1], "--check") == 0) {
+        if (!decoder) return 1;
+        for (int i = 0; const auto* config = avcodec_get_hw_config(decoder, i); ++i) {
+            if (config->device_type == AV_HWDEVICE_TYPE_DRM &&
+                config->pix_fmt == AV_PIX_FMT_DRM_PRIME &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) return 0;
+        }
+        return 1;
+    }
     if (argc != 3) {
         std::fputs("Usage: pindi-hevc-test FPS_NUM FPS_DEN\n", stderr);
         return 2;
@@ -124,7 +146,7 @@ int main(int argc, char** argv) {
     const int num = std::atoi(argv[1]), den = std::atoi(argv[2]);
     if (num <= 0 || den <= 0) return 2;
     Player p;
-    const auto* decoder = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    p.frameNs = uint64_t(den) * 1000000000ULL / num;
     if (!decoder || !(p.codec = avcodec_alloc_context3(decoder)) ||
         !p.packet || !p.frame || !p.scanning ||
         av_hwdevice_ctx_create(&p.codec->hw_device_ctx, AV_HWDEVICE_TYPE_DRM,
