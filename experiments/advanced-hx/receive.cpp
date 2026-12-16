@@ -46,6 +46,7 @@ class PacketWriter {
     std::atomic<unsigned> written{0};
     int64_t maxWriteUs=0;
     unsigned slowWrites=0;
+    const bool framed;
     std::thread worker;
 
     void run() {
@@ -60,7 +61,9 @@ class PacketWriter {
                 pendingBytes-=data.size;
             }
             auto start=Clock::now();
-            const size_t n=std::fwrite(data.block.data,1,data.size,stdout);
+            const int64_t header[]={static_cast<int64_t>(data.size),hx_direct::steadyUs(data.queued)};
+            const bool headerOk=!framed || std::fwrite(header,sizeof(header),1,stdout)==1;
+            const size_t n=headerOk?std::fwrite(data.block.data,1,data.size,stdout):0;
             pool.release(data.block);
             if(n!=data.size) {
                 writeFailed=true;
@@ -77,7 +80,7 @@ public:
     static constexpr size_t maxPackets=64;
     static constexpr size_t maxBytes=8*1024*1024;
     enum class Result { queued, full, failed };
-    PacketWriter():worker([this]{run();}) {}
+    explicit PacketWriter(bool withTimestamps):framed(withTimestamps),worker([this]{run();}) {}
     ~PacketWriter() {
         finish();
         for(auto& item:pending) pool.release(item.block);
@@ -193,18 +196,18 @@ static bool waitForHandoffGo() {
     return false;
 }
 
-static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm) {
+static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm, bool hevc) {
     const bool service=directDrm || std::getenv("PINDI_HX_SERVICE")!=nullptr;
     // Older queued packets are discarded and playback restarts at the next keyframe.
     const auto budget=std::chrono::milliseconds(envLong("PINDI_HX_MAX_QUEUE_MS",100,20,2000));
     const char* audSetting=std::getenv("PINDI_HX_AUD");
-    const bool delimiter=!audSetting || std::strcmp(audSetting,"0")!=0;
+    const bool delimiter=!hevc && (!audSetting || std::strcmp(audSetting,"0")!=0);
     auto deadline=seconds?Clock::now()+std::chrono::seconds(seconds):Clock::time_point::max();
     auto nextStats=Clock::now()+std::chrono::seconds(1);
     auto nextKeyframeRequest=Clock::now()+std::chrono::seconds(6);
     unsigned count=0, keys=0, skipped=0, invalid=0, received=0, flushes=0, resyncDropped=0;
     std::unique_ptr<PacketWriter> output;
-    if(!directDrm) output=std::make_unique<PacketWriter>();
+    if(!directDrm) output=std::make_unique<PacketWriter>(hevc);
     std::unique_ptr<hx_direct::V4l2DrmPipeline> direct;
     bool started=false, resync=false, formatReported=false;
     const auto captureStart=Clock::now();
@@ -300,7 +303,7 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm)
         const auto header=packet.version>0?static_cast<size_t>(packet.version):0;
         bool valid=video.xres==1920 && video.yres==1080 &&
             header>=sizeof(packet) && header<=bytes &&
-            packet.fourCC==NDIlib_compressed_FourCC_type_H264 &&
+            packet.fourCC==(hevc?NDIlib_compressed_FourCC_type_HEVC:NDIlib_compressed_FourCC_type_H264) &&
             packet.data_size<=bytes-header &&
             packet.extra_data_size<=bytes-header-packet.data_size;
         if(valid) {
@@ -395,13 +398,14 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm)
 int main(int argc,char** argv) {
     if(argc==2 && std::strcmp(argv[1],"--check-drm")==0) return 0;
     const bool directDrm=(argc==3 && std::strcmp(argv[1],"--drm")==0);
+    const bool hevc=argc==3 && std::strcmp(argv[1],"--hevc-pipe")==0;
     if(!directDrm && argc!=3) {
-        std::fprintf(stderr,"usage: hx-high SOURCE SECONDS | hx-high --drm SOURCE\n");
+        std::fprintf(stderr,"usage: hx-high SOURCE SECONDS | hx-high --drm SOURCE | hx-high --hevc-pipe SOURCE\n");
         return 2;
     }
-    const char* sourceName=directDrm?argv[2]:argv[1];
-    int seconds=directDrm?0:std::atoi(argv[2]);
-    if(!directDrm && (seconds<0 || seconds>300 || (!seconds && !std::getenv("PINDI_HX_SERVICE")))) return 2;
+    const char* sourceName=(directDrm || hevc)?argv[2]:argv[1];
+    int seconds=(directDrm || hevc)?0:std::atoi(argv[2]);
+    if(!directDrm && !hevc && (seconds<0 || seconds>300 || (!seconds && !std::getenv("PINDI_HX_SERVICE")))) return 2;
     if(!NDIlib_initialize()) return 2;
     std::signal(SIGPIPE,SIG_IGN);
     std::signal(SIGINT,handleStop);
@@ -423,7 +427,7 @@ int main(int argc,char** argv) {
             if(std::strcmp(sourceName,sources[i].p_ndi_name)) continue;
             NDIlib_recv_create_v3_t options{};
             options.source_to_connect_to=sources[i];
-            options.color_format=static_cast<NDIlib_recv_color_format_e>(NDIlib_recv_color_format_ex_compressed_v3);
+            options.color_format=static_cast<NDIlib_recv_color_format_e>(hevc?NDIlib_recv_color_format_ex_compressed_v4:NDIlib_recv_color_format_ex_compressed_v3);
             options.bandwidth=pindi_video_bandwidth(true);
             options.allow_video_fields=true;
             receiver=NDIlib_recv_create_v4(&options,nullptr);
@@ -431,7 +435,7 @@ int main(int argc,char** argv) {
         }
     }
     if(!receiver && runningSignal) std::fprintf(stderr,"could not open source %s\n",sourceName);
-    int status=receiver?capture(receiver,seconds,directDrm):(runningSignal?1:0);
+    int status=receiver?capture(receiver,seconds,directDrm,hevc):(runningSignal?1:0);
     if(receiver) NDIlib_recv_destroy(receiver);
     if(finder) NDIlib_find_destroy(finder);
     NDIlib_destroy();
