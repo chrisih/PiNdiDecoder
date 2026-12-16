@@ -42,13 +42,15 @@ cmake -S . -B build -DNDI_ROOT=/path/to/standard-sdk \
 cmake --build build --target pindi-advanced-hx-receive pindi-advanced-hx-render pindi-advanced-hx-dmabuf
 ```
 
-On an isolated test system, release DRM master before running the bench. Find the connected 1080p CRTC and a compatible NV12 overlay with `modetest -M vc4 -p`. The two IDs in this example are specific to the test Pi.
+On an isolated test system, release DRM master before running the bench. Pass two zero IDs for automatic detection of the active HDMI CRTC and NV12 overlay, or supply both IDs from `modetest -M vc4 -p`.
 
 ```sh
-bash experiments/advanced-hx/run.sh build 'NDI source name' 30 97 98 30000/1001
+bash experiments/advanced-hx/run.sh build 'NDI source name' 30 0 0 30000/1001
 ```
 
-The program expects an Annex B H.264 source and an active 1920 ? 1080 HDMI mode. Supply the actual source frame rate. The diagnostic runner uses a fixed frame cadence and a raw video pipe. It measures packet acquisition and DRM updates, and requires timestamp-aware playback and reconnect handling before service integration.
+The program expects an Annex B H.264 source. The FFmpeg DMA-BUF and copy outputs search the DRM cards for an active progressive 1920x1080 or 1920x1200 HDMI display. On the latter, they center the 1080-line picture with a 60-line offset. The release installer also updates the standalone renderer on images with the existing Full HD boot logo in `/opt/pindi-boot-splash`. The web updater leaves that separate renderer in place.
+
+Supply the actual source frame rate. The diagnostic runner uses a fixed frame cadence and a raw video pipe. It measures packet acquisition and DRM updates, and requires timestamp-aware playback and reconnect handling before service integration.
 
 The receiver requests a keyframe after an initial video silence of six seconds when a connection exists. It holds at most 64 compressed packets and 8 MiB between acquisition and the decoder pipe, but only for a short time: if the oldest queued packet is older than `PINDI_HX_MAX_QUEUE_MS` (default 100 ms, range 20–2000) or the queue is full, the receiver discards the queued packets, requests a keyframe and resumes at the next keyframe instead of letting latency grow. The receiver appends an H.264 access unit delimiter after each packet so FFmpeg's raw H.264 parser releases the picture immediately instead of waiting for the next packet. Set `PINDI_HX_AUD=0` to compare without it. The receiver reports the source FourCC and scan type once and exits with status 3 for Full NDI (SpeedHQ) or interlaced sources.
 
@@ -122,7 +124,7 @@ newer paths are opt-in and selected with environment variables of the service:
 | `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
 | `PINDI_FULL_NDI_PLAYER` | `isp` (default), `standard`, `speedhq` | The ISP uses NV12 (4:2:0). Select `standard` to bypass it. `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
 | `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
-| `PINDI_ISP_DEPTH` | `3` (default), `2` | Frames the ISP player queues before it shows the first ISP result. Depth 2 can show the picture up to one frame (33 ms at 30 fps) earlier, but leaves the ISP less slack. If the ISP does not return a frame within 2 s, the player exits and the service continues with the standard player. Compare `age_p50_ms` and `display_fps` before keeping a lower value. |
+| `PINDI_ISP_DEPTH` | `2` (Pi 4B default), `3` (other boards) | Frames the ISP player queues before it shows the first ISP result. Depth 2 can show the picture up to one frame (33 ms at 30 fps) earlier, but leaves the ISP less slack. If the ISP does not return a frame within 2 s, the player exits and the service continues with the standard player. Use the same source to compare `age_p95_ms`, `queue_video` and `display_fps` at both depths. |
 
 Unknown values are ignored with a warning in the journal, and the service logs
 the active selection at start (`[advanced] playback paths: ...`). Set the
@@ -305,7 +307,7 @@ enabled on the TV. Some TVs handle the channel keys locally, even with CEC enabl
 The web service requires the Linux CEC input device and the optional
 `cec-ctl` utility (Debian package `v4l-utils`). It registers as
 `PiNdiDecoder` when the HDMI adapter has no logical CEC address.
-The managed player starts a separate audio-only NDI receiver for the selected source in all playback profiles. NDI FrameSync adapts the audio stream to the ALSA playback clock at 48 kHz stereo. Source changes and service shutdown stop the previous audio process. On first setup, sign in to the web interface as `admin` with `christuskirche1966`. Use the password change link to set a device-specific password. Updates preserve existing credentials. The dashboard plots temperature, player CPU usage and HDMI frame rate over the last five minutes while the page is open. The web interface can disable or enable HDMI audio globally across sources, profiles and reboots. Saving a changed setting briefly restarts active playback. To force mute independently of the web setting, set `PINDI_AUDIO=0` in the **player** service environment. The Pi 3 defaults to `hdmi:CARD=vc4hdmi,DEV=0`; override with `PINDI_AUDIO_DEVICE` for another ALSA output. Local builds require `libasound2-dev`.
+The managed player starts a separate audio-only NDI receiver for the selected source in all playback profiles. NDI FrameSync adapts the audio stream to the ALSA playback clock at 48 kHz stereo. Source changes and service shutdown stop the previous audio process. On first setup, sign in to the web interface as `admin` with `christuskirche1966`. Use the password change link to set a device-specific password. Updates preserve existing credentials. The dashboard plots temperature, player CPU usage and HDMI frame rate over the last five minutes while the page is open. The web interface can disable or enable HDMI audio globally across sources, profiles and reboots. Saving a changed setting briefly restarts active playback. To force mute independently of the web setting, set `PINDI_AUDIO=0` in the **player** service environment. The Pi 3 defaults to `hdmi:CARD=vc4hdmi,DEV=0`. On Pi 4 the audio helper follows the first connected HDMI port, preferring HDMI0 if both are connected. Set `PINDI_AUDIO_DEVICE` to override the ALSA output. Local builds require `libasound2-dev`.
 
 Set `PINDI_CEC=0` in the web service environment to disable remote input.
 

@@ -248,6 +248,13 @@ if [[ -f $tmp/player/libpindi-hwdec.so ]]; then
   install_atomic 755 "$tmp/player/libpindi-hwdec.so" /usr/local/bin/libpindi-hwdec.so
 fi
 install_atomic 755 "$tmp/player/pindi" /usr/local/bin/pindi
+# Existing Full HD splash images use a standalone copy of the NV12 renderer.
+splash=/opt/pindi-boot-splash
+if [[ -f $tmp/player/pindi-advanced-hx-render && -f $splash/logo-strip.nv12 && -f $splash/start.sh &&
+      -f $splash/render-fullhd && ! -L $splash/render-fullhd ]] &&
+   grep -q 'render-fullhd' "$splash/start.sh"; then
+  install_atomic 755 "$tmp/player/pindi-advanced-hx-render" "$splash/render-fullhd"
+fi
 if ((wired)); then
   cfg=/boot/firmware/config.txt
   test -f "$cfg"

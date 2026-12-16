@@ -15,7 +15,7 @@
 #include <drm.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
-#include <xf86drmMode.h>
+#include "hdmi_output.h"
 #include "rt_priority.h"
 
 enum { width=1920, height=1080 };
@@ -62,56 +62,11 @@ static void wait_vblank(void) {
     do { rc=drmWaitVBlank(drm,&vb); } while(rc && errno==EINTR);
     if(rc) fail("wait for CRTC vblank");
 }
-static int find_output(int fd, uint32_t format, uint32_t *crtc_id,
-                       uint32_t *plane_id) {
-    drmModeRes *resources=drmModeGetResources(fd);
-    if(!resources) return -1;
-    unsigned index=0;
-    for(int i=0;i<resources->count_connectors && !*crtc_id;++i) {
-        drmModeConnector *connector=drmModeGetConnectorCurrent(fd,resources->connectors[i]);
-        if(!connector) continue;
-        if(connector->connector_type==DRM_MODE_CONNECTOR_HDMIA &&
-           connector->connection==DRM_MODE_CONNECTED && connector->encoder_id) {
-            drmModeEncoder *encoder=drmModeGetEncoder(fd,connector->encoder_id);
-            if(encoder) {
-                for(int j=0;j<resources->count_crtcs && j<32;++j) {
-                    if(resources->crtcs[j]==encoder->crtc_id) {
-                        *crtc_id=encoder->crtc_id;
-                        index=(unsigned)j;
-                        break;
-                    }
-                }
-                drmModeFreeEncoder(encoder);
-            }
-        }
-        drmModeFreeConnector(connector);
-    }
-    drmModeFreeResources(resources);
-    if(!*crtc_id) return -1;
-    drmModePlaneRes *planes=drmModeGetPlaneResources(fd);
-    if(!planes) return -1;
-    for(uint32_t i=0;i<planes->count_planes && !*plane_id;++i) {
-        drmModePlane *plane=drmModeGetPlane(fd,planes->planes[i]);
-        if(!plane) continue;
-        if(plane->possible_crtcs&(1u<<index)) {
-            for(uint32_t j=0;j<plane->count_formats;++j) {
-                if(plane->formats[j]==format) {
-                    *plane_id=plane->plane_id;
-                    break;
-                }
-            }
-        }
-        drmModeFreePlane(plane);
-    }
-    drmModeFreePlaneResources(planes);
-    return *plane_id?0:-1;
-}
-
 static int atomic_enabled;
 static uint32_t fb_property, crtc_property, fence_property;
 static uint32_t geometry_properties[8];
 static const char *geometry_names[]={"CRTC_X","CRTC_Y","CRTC_W","CRTC_H","SRC_X","SRC_Y","SRC_W","SRC_H"};
-static const uint32_t geometry_values[]={0,0,width,height,0,0,width<<16,height<<16};
+static uint32_t geometry_values[]={0,0,width,height,0,0,width<<16,height<<16};
 
 static uint32_t property_id(int fd,uint32_t object,uint32_t type,const char *name) {
     drmModeObjectPropertiesPtr props=drmModeObjectGetProperties(fd,object,type);
@@ -191,18 +146,19 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
         errno=EINVAL;
         fail("unsupported decoder crop");
     }
-    drm=open("/dev/dri/card0",O_RDWR|O_CLOEXEC);
-    if(drm<0) fail("open KMS");
+    int top=0;
     crtc_id=plane_id=0;
-    if(find_output(drm,DRM_FORMAT_NV12,&crtc_id,&plane_id)<0) {
+    drm=open_hdmi_output(DRM_FORMAT_NV12,&crtc_id,&plane_id,&top);
+    if(drm<0) {
         errno=ENODEV;
-        fail("find active HDMI NV12 plane");
+        fail("No compatible active HDMI NV12 plane");
     }
+    geometry_values[1]=top;
     drmModeCrtcPtr crtc=drmModeGetCrtc(drm,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height+2u*top ||
        (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
         errno=ENODEV;
-        fail("active HDMI is not progressive 1080p");
+        fail("active HDMI mode changed during setup");
     }
     fprintf(stderr,"DMABUF HDMI mode %ux%u %.3f Hz\n",crtc->width,crtc->height,
             crtc->mode.htotal && crtc->mode.vtotal ?
@@ -284,7 +240,7 @@ static void *presenter_loop(void *unused) {
             }
             if(target>now) wait_until(target);
             start=now_ns();
-            if(drmModeSetPlane(drm,plane_id,crtc_id,fb,0,0,0,width,height,
+            if(drmModeSetPlane(drm,plane_id,crtc_id,fb,0,0,geometry_values[1],width,height,
                                0,0,width<<16,height<<16)<0) fail("update imported plane");
             wait_vblank();
         }

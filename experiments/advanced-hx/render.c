@@ -13,7 +13,7 @@
 #include <drm_fourcc.h>
 #include <drm_mode.h>
 #include <xf86drm.h>
-#include <xf86drmMode.h>
+#include "hdmi_output.h"
 
 enum { width=1920, height=1080, buffers=3 };
 struct buffer {
@@ -30,51 +30,6 @@ static void wait_until(uint64_t ns) {
     struct timespec t={ns/1000000000,ns%1000000000};
     while(clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)==EINTR) {}
 }
-static int find_output(int fd, uint32_t format, uint32_t *crtc_id,
-                       uint32_t *plane_id) {
-    drmModeRes *resources=drmModeGetResources(fd);
-    if(!resources) return -1;
-    unsigned index=0;
-    for(int i=0;i<resources->count_connectors && !*crtc_id;++i) {
-        drmModeConnector *connector=drmModeGetConnectorCurrent(fd,resources->connectors[i]);
-        if(!connector) continue;
-        if(connector->connector_type==DRM_MODE_CONNECTOR_HDMIA &&
-           connector->connection==DRM_MODE_CONNECTED && connector->encoder_id) {
-            drmModeEncoder *encoder=drmModeGetEncoder(fd,connector->encoder_id);
-            if(encoder) {
-                for(int j=0;j<resources->count_crtcs && j<32;++j) {
-                    if(resources->crtcs[j]==encoder->crtc_id) {
-                        *crtc_id=encoder->crtc_id;
-                        index=(unsigned)j;
-                        break;
-                    }
-                }
-                drmModeFreeEncoder(encoder);
-            }
-        }
-        drmModeFreeConnector(connector);
-    }
-    drmModeFreeResources(resources);
-    if(!*crtc_id) return -1;
-    drmModePlaneRes *planes=drmModeGetPlaneResources(fd);
-    if(!planes) return -1;
-    for(uint32_t i=0;i<planes->count_planes && !*plane_id;++i) {
-        drmModePlane *plane=drmModeGetPlane(fd,planes->planes[i]);
-        if(!plane) continue;
-        if(plane->possible_crtcs&(1u<<index)) {
-            for(uint32_t j=0;j<plane->count_formats;++j) {
-                if(plane->formats[j]==format) {
-                    *plane_id=plane->plane_id;
-                    break;
-                }
-            }
-        }
-        drmModeFreePlane(plane);
-    }
-    drmModeFreePlaneResources(planes);
-    return *plane_id?0:-1;
-}
-
 static int allocate(int fd, struct buffer *b, uint32_t format) {
     b->storage.width=width;
     b->storage.height=height*3/2;
@@ -161,18 +116,19 @@ int main(int argc,char **argv) {
     struct buffer fb[buffers]={0};
     const size_t frame_size=width*height*3/2;
     unsigned char *frame=malloc(frame_size);
-    int fd=open("/dev/dri/card0",O_RDWR|O_CLOEXEC);
+    int top=0;
+    int fd=open_hdmi_output(format,&crtc_id,&plane_id,&top);
     int result=1;
-    if(fd<0 || !frame) { perror("open DRM or allocate input"); goto cleanup; }
-    if((!crtc_id || !plane_id) && (crtc_id || plane_id || find_output(fd,format,&crtc_id,&plane_id)<0)) {
+    if(fd<0) {
         fputs("No compatible active HDMI output and overlay found\n",stderr);
         goto cleanup;
     }
+    if(!frame) { perror("allocate input"); goto cleanup; }
     if(getenv("PINDI_HX_SERVICE")) setvbuf(stdout,NULL,_IOLBF,0);
     drmModeCrtcPtr crtc=drmModeGetCrtc(fd,crtc_id);
-    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height ||
+    if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height+2u*top ||
        (crtc->mode.flags&DRM_MODE_FLAG_INTERLACE)) {
-        fputs("An active 1920x1080 progressive CRTC is required\n",stderr);
+        fputs("Active HDMI mode changed during setup\n",stderr);
         if(crtc) drmModeFreeCrtc(crtc);
         goto cleanup;
     }
@@ -206,7 +162,7 @@ int main(int argc,char **argv) {
         }
         if(target_ns>now) wait_until(target_ns);
         uint64_t start=now_ns();
-        if(drmModeSetPlane(fd,plane_id,crtc_id,b->fb,0,0,0,width,height,
+        if(drmModeSetPlane(fd,plane_id,crtc_id,b->fb,0,0,top,width,height,
                            0,0,width<<16,height<<16)<0) {
             perror("update KMS plane");
             goto cleanup;

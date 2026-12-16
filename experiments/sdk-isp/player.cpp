@@ -1,12 +1,20 @@
 #include "direct_player.hpp"
 #include "ndi_bandwidth.h"
 #include <iostream>
+#include <fstream>
 #include <charconv>
 #include <stdexcept>
 #include <vector>
 
-// Standalone 1080p UYVY experiment. No changes to service routing.
+// Full NDI UYVY to NV12 via the Raspberry Pi ISP.
 namespace {
+int defaultDepth() {
+    std::ifstream model("/proc/device-tree/model");
+    std::string name;
+    std::getline(model,name,'\0');
+    // Keep the established three-frame start on Pi 3 and unknown boards.
+    return name.rfind("Raspberry Pi 4 Model B",0)==0 ? 2 : 3;
+}
 constexpr auto input = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 constexpr auto capture = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 void control(int fd, unsigned long op, void* arg) {
@@ -77,7 +85,15 @@ struct Isp {
         while (ioctl(fd,VIDIOC_DQBUF,&b)<0) {
             if ((errno!=EAGAIN && errno!=EINTR) || std::chrono::steady_clock::now()>until)
                 throw std::runtime_error("ISP dequeue failed or timed out");
-            std::this_thread::sleep_for(std::chrono::microseconds(300));
+            // The mem2mem device signals capture and input completions separately.
+            const auto left=until-std::chrono::steady_clock::now();
+            if (left<=decltype(left)::zero()) throw std::runtime_error("ISP dequeue timed out");
+            pollfd ready{fd,static_cast<short>(type==capture ? POLLIN : POLLOUT),0};
+            const int ms=std::chrono::ceil<std::chrono::milliseconds>(left).count();
+            const int rc=poll(&ready,1,ms);
+            if (rc<0 && errno==EINTR) continue;
+            if (rc<=0 || (ready.revents & (POLLERR|POLLHUP|POLLNVAL)))
+                throw std::runtime_error("ISP buffer wait failed or timed out");
         }
         if (b.flags&V4L2_BUF_FLAG_ERROR) throw std::runtime_error("ISP marked frame invalid");
         return b;
@@ -93,9 +109,9 @@ int main(int argc,char** argv) try {
         if (result.ec!=std::errc{} || result.ptr!=end || seconds<1 || seconds>3600) return 2;
     }
     if ((argc!=2 && argc!=3) || !NDIlib_initialize()) return 2;
-    // Input frames queued before the first ISP result is taken; the displayed frame trails the
-    // newest input by up to depth-1 frames. 3 is the hardware-tested setting.
-    int depth=3;
+    // Queue at least two inputs. The Pi 4 ISP can return the second image
+    // while releasing the first input slot. Use the capture timestamp for age.
+    int depth=defaultDepth();
     if (const char* setting=std::getenv("PINDI_ISP_DEPTH"); setting && *setting) {
         const auto end=setting+std::strlen(setting);
         int value=0;
@@ -182,9 +198,12 @@ int main(int argc,char** argv) try {
         if (continuous && completed-report>=std::chrono::seconds(1)) {
             NDIlib_recv_performance_t drops{};
             NDIlib_recv_get_performance(rx,nullptr,&drops);
+            NDIlib_recv_queue_t queue{};
+            NDIlib_recv_get_queue(rx,&queue);
             const double fps=(shown-reported)/std::chrono::duration<double>(completed-report).count();
             std::cout<<"fps="<<fps<<" display_fps="<<fps<<" shown="<<shown
-                     <<" sdk_video_drops="<<drops.video_frames<<" output=isp_nv12";
+                     <<" sdk_video_drops="<<drops.video_frames<<" queue_video="<<queue.video_frames
+                     <<" isp_depth="<<depth<<" output=isp_nv12";
             if (!ages.empty()) {
                 std::sort(ages.begin(),ages.end());
                 std::cout<<" age_p50_ms="<<ages[(ages.size()-1)/2]

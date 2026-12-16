@@ -14,7 +14,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <fstream>
 #include <thread>
+
+static std::string hdmiDevice() {
+    const char* overrideDevice=std::getenv("PINDI_AUDIO_DEVICE");
+    if (overrideDevice && *overrideDevice) return overrideDevice;
+    // Pi 3 has one unnumbered card. Pi 4 exposes one card per HDMI port.
+    if (access("/proc/asound/vc4hdmi0",F_OK)==0) {
+        // Both ALSA cards can report the same ELD. Follow DRM connector state.
+        for (int port : {1, 2}) {
+            for (int card=0; card<8; ++card) {
+                std::string path="/sys/class/drm/card"+std::to_string(card)+"-HDMI-A-"+std::to_string(port);
+                std::ifstream status(path+"/status");
+                std::string state;
+                if (status>>state && state=="connected")
+                    return port==1 ? "hdmi:CARD=vc4hdmi0,DEV=0" : "hdmi:CARD=vc4hdmi1,DEV=0";
+            }
+        }
+        return "hdmi:CARD=vc4hdmi0,DEV=0";
+    }
+    return "hdmi:CARD=vc4hdmi,DEV=0";
+}
 
 // The video receiver retains ownership of its ISP allocator. FrameSync uses a
 // separate audio-only receiver so ALSA can clock audio independently of KMS.
@@ -29,8 +50,8 @@ static void play(const std::string& source) {
     if (!fs) { std::fprintf(stderr,"HDMI audio: FrameSync unavailable\n"); return; }
     std::unique_ptr<std::remove_pointer_t<decltype(fs)>,decltype(&NDIlib_framesync_destroy)> sync(fs,NDIlib_framesync_destroy);
     constexpr int rate=48000, channels=2, block=480;
-    const char* device=std::getenv("PINDI_AUDIO_DEVICE");
-    if (!device || !*device) device="hdmi:CARD=vc4hdmi,DEV=0";
+    const auto selected=hdmiDevice();
+    const char* device=selected.c_str();
     snd_pcm_t* handle=nullptr;
     int rc=snd_pcm_open(&handle,device,SND_PCM_STREAM_PLAYBACK,SND_PCM_NONBLOCK);
     if (rc<0) { std::fprintf(stderr,"HDMI audio %s: %s\n",device,snd_strerror(rc)); return; }
