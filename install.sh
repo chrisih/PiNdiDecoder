@@ -42,8 +42,12 @@ done
 [[ $(dpkg --print-architecture) == arm64 ]] || { echo "64-bit Raspberry Pi OS required"; exit 1; }
 . /etc/os-release
 [[ ${VERSION_CODENAME:-} == bookworm || ${VERSION_CODENAME:-} == trixie ]] || { echo "Bookworm or Trixie required"; exit 1; }
+model=$(tr -d '\0' < /proc/device-tree/model)
+case "$model" in
+  "Raspberry Pi 4 Model B"*) package_model=pi4b; cpu=cortex-a72 ;;
+  *) package_model=pi3b; cpu=cortex-a53 ;;
+esac
 if [[ -n $temp_soft_limit ]]; then
-  model=$(tr -d '\0' < /proc/device-tree/model) || exit 1
   case "$model" in
     "Raspberry Pi 3 Model B Plus"*|"Raspberry Pi 3 Model A Plus"*) ;;
     *) echo "--temp-soft-limit requires a Raspberry Pi 3B+ or 3A+; detected: $model" >&2; exit 1 ;;
@@ -89,7 +93,7 @@ cleanup() {
 trap cleanup EXIT
 if [[ -z $artifact ]]; then
   release="https://github.com/$repo/releases/latest/download"
-  name=pindi-pi3b-arm64-bookworm.tar.gz
+  name="pindi-$package_model-arm64-bookworm.tar.gz"
   artifact="$tmp/$name"
   curl -fsSL --retry 3 "$release/$name.sha256" -o "$tmp/$name.sha256"
   curl -fsSL --retry 3 "$release/$name" -o "$artifact"
@@ -165,7 +169,7 @@ if [[ -n $advanced_sdk ]]; then
     hx_includes=(-I "$script_dir/src" -I "$script_dir/experiments/advanced-hx")
   fi
   hx_drm_flags=$(pkg-config --cflags --libs libdrm)
-  g++ -std=c++17 -O3 -DNDEBUG -mcpu=cortex-a53 -pthread "${hx_includes[@]}" \
+  g++ -std=c++17 -O3 -DNDEBUG -mcpu="$cpu" -pthread "${hx_includes[@]}" \
     -isystem "$(dirname "$header")" "$source" \
     "$stage/libndi_advanced.so.6" $hx_drm_flags -Wl,-rpath,'$ORIGIN' \
     -o "$stage/pindi-advanced-hx-receive"
@@ -176,7 +180,7 @@ if [[ -n $advanced_sdk ]]; then
   isp_source="$tmp/player/advanced-speedhq/isp.cpp"
   if [[ ! -f $isp_source ]]; then isp_source="$script_dir/experiments/sdk-isp/player.cpp"; fi
   if [[ -f $isp_source ]]; then
-    g++ -std=c++17 -O3 -mcpu=cortex-a53 -pthread "${hx_includes[@]}" -isystem "$(dirname "$header")" \
+    g++ -std=c++17 -O3 -mcpu="$cpu" -pthread "${hx_includes[@]}" -isystem "$(dirname "$header")" \
       "$isp_source" "$stage/libndi_advanced.so.6" $hx_drm_flags -Wl,-rpath,'$ORIGIN' -o "$stage/pindi-sdk-isp"
   fi
   # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
@@ -188,7 +192,7 @@ if [[ -n $advanced_sdk ]]; then
     speedhq_source="$script_dir/experiments/speedhq/pipeline.cpp"; speedhq_include="$script_dir/src"
   fi
   if [[ -f $speedhq_source ]] && speedhq_flags=$(pkg-config --cflags --libs libdrm libavcodec libavutil) &&
-     g++ -std=c++17 -O3 -DNDEBUG -mcpu=cortex-a53 -pthread -I "$speedhq_include" -isystem "$(dirname "$header")" \
+     g++ -std=c++17 -O3 -DNDEBUG -mcpu="$cpu" -pthread -I "$speedhq_include" -isystem "$(dirname "$header")" \
        "$speedhq_source" "$stage/libndi_advanced.so.6" $speedhq_flags -Wl,-rpath,'$ORIGIN' \
        -o "$stage/pindi-advanced-speedhq"; then
     LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-speedhq" --check ||

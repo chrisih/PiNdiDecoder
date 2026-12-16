@@ -433,7 +433,12 @@ def restore_backup():
     return player_version()
 def update_player():
     base="https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
-    name="pindi-pi3b-arm64-bookworm.tar.gz"
+    try:
+        model=Path("/proc/device-tree/model").read_text().rstrip("\0")
+    except FileNotFoundError:
+        model=""
+    variant="pi4b" if model.startswith("Raspberry Pi 4 Model B") else "pi3b"
+    name=f"pindi-{variant}-arm64-bookworm.tar.gz"
     target=Path("/usr/local/bin/pindi")
     ui=Path("/usr/local/bin/pindi-webui")
     with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:

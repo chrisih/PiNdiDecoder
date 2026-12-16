@@ -1,4 +1,4 @@
-name: Raspberry Pi 3B ARM64
+name: Raspberry Pi ARM64
 on:
   push:
     branches: [main]
@@ -11,7 +11,16 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - model: pi3b
+            cpu: cortex-a53
+          - model: pi4b
+            cpu: cortex-a72
     env:
+      PINDI_CPU: ${{ matrix.cpu }}
+      PINDI_PACKAGE: pindi-${{ matrix.model }}-arm64-bookworm
       NDI_SDK_URL: ${{ vars.NDI_SDK_URL }}
       NDI_ACCEPT_EULA: ${{ vars.NDI_ACCEPT_EULA }}
     steps:
@@ -24,7 +33,7 @@ jobs:
           fi
       - name: Build in Debian Bookworm ARM64
         run: |
-          docker run --rm --platform linux/arm64 -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e GITHUB_SHA -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
+          docker run --rm --platform linux/arm64 -e PINDI_CPU -e PINDI_PACKAGE -e GITHUB_RUN_NUMBER -e GITHUB_RUN_ATTEMPT -e GITHUB_SHA -e NDI_SDK_URL -e NDI_ACCEPT_EULA -v "$PWD:/src" -w /src debian:bookworm bash -euxo pipefail -c '
             apt-get update
             apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates file binutils libavahi-client-dev libavahi-common-dev libdrm-dev libasound2-dev pkg-config python3
             mkdir -p /tmp/ndi
@@ -51,8 +60,8 @@ jobs:
             done < <(find /tmp/ndi -path "*/lib/aarch64-rpi4-linux-gnueabi/libndi.so*" -type f)
             test -n "$lib"
             echo "Selected SDK library: $lib"
-            cmake -S . -B build -DPINDI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}+${GITHUB_SHA:0:8}" -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
-            cmake -S . -B build -DPINDI_BUILD_HX_OUTPUT=ON -DCMAKE_C_FLAGS="-mcpu=cortex-a53" -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG"
+            cmake -S . -B build -DPINDI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}+${GITHUB_SHA:0:8}" -DCMAKE_BUILD_TYPE=Release -DNDI_INCLUDE="$(dirname "$header")" -DNDI_LIBRARY="$lib" -DCMAKE_CXX_FLAGS="-mcpu=$PINDI_CPU" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+            cmake -S . -B build -DPINDI_BUILD_HX_OUTPUT=ON -DCMAKE_C_FLAGS="-mcpu=$PINDI_CPU" -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG"
             cmake --build build -j2
             mkdir -p dist
             install -m755 build/pindi dist/pindi
@@ -71,12 +80,12 @@ jobs:
             mkdir -p dist/advanced-speedhq
             cp experiments/sdk-isp/player.cpp dist/advanced-speedhq/isp.cpp
             cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp src/ndi_bandwidth.h src/rt_priority.h dist/advanced-speedhq/
-            tar -czf pindi-pi3b-arm64-bookworm.tar.gz -C dist .
+            tar -czf "$PINDI_PACKAGE.tar.gz" -C dist .
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: pindi-pi3b-arm64-bookworm
-          path: pindi-pi3b-arm64-bookworm.tar.gz
+          name: ${{ env.PINDI_PACKAGE }}
+          path: ${{ env.PINDI_PACKAGE }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -91,12 +100,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: pindi-pi3b-arm64-bookworm
+          pattern: pindi-*-arm64-bookworm
+          merge-multiple: true
       - name: Publish successful build
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          sha256sum pindi-pi3b-arm64-bookworm.tar.gz > pindi-pi3b-arm64-bookworm.tar.gz.sha256
-          gh release create "$tag" pindi-pi3b-arm64-bookworm.tar.gz pindi-pi3b-arm64-bookworm.tar.gz.sha256 --target "$GITHUB_SHA" --title "$tag" --notes "ARM64 build $GITHUB_SHA. The Quality profile supports locally provisioned NDI Advanced receivers with H.264 passthrough, NV12 DMA-BUF, and low-latency DRM presentation. The Advanced SDK and SDK-linked receiver must be provisioned locally. Standard profiles remain available." --latest
+          assets=()
+          for model in pi3b pi4b; do
+            archive="pindi-$model-arm64-bookworm.tar.gz"
+            sha256sum "$archive" > "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
+          gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "$tag" --notes "ARM64 build $GITHUB_SHA for Raspberry Pi 3 (Cortex-A53) and Raspberry Pi 4 (Cortex-A72). The Quality profile supports locally provisioned NDI Advanced receivers with H.264 passthrough, NV12 DMA-BUF, and low-latency DRM presentation. The Advanced SDK and SDK-linked receiver must be provisioned locally. Standard profiles remain available." --latest
