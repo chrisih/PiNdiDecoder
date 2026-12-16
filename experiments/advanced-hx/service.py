@@ -203,6 +203,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
     metrics = {"packets": 0, "sdk_video_drops": 0, "frames": 0, "queue_video": 0,
                "max_frame_interval_ns": 0, "max_present_ns": 0, "flushes": 0, "resync_dropped": 0}
     age_lock = threading.Lock()
+    rx_gaps = []
     age_samples = []
     measured_ages = []
     decode_samples = []
@@ -254,6 +255,9 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             print("[advanced receiver]", line, flush=True)
         elif line.startswith("receiver_stats "):
             stats = {k: int(v) for k, v in (item.split("=", 1) for item in line.split()[1:])}
+            if "max_rx_gap_us" in stats:
+                with age_lock:
+                    rx_gaps.append(stats["max_rx_gap_us"])
             metrics.update(stats)
             # Older receivers only report submitted packets.
             receiver_sample = (stats.get("received", stats["packets"]), stats["packets"],
@@ -440,6 +444,7 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             cpu_pct = max(0.0, (now_cpu - last_cpu) * 100.0 / elapsed)
             last_cpu = now_cpu
             with age_lock:
+                gaps, rx_gaps[:] = list(rx_gaps), []
                 m_ages, measured_ages[:] = list(measured_ages), []
                 e_ages, age_samples[:] = list(age_samples), []
                 d_times, decode_samples[:] = list(decode_samples), []
@@ -456,6 +461,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                 age = ""
             if d_times:
                 age += f"decode_p50_ms={percentile(d_times, 0.5):.1f} decode_p95_ms={percentile(d_times, 0.95):.1f} "
+            if gaps:
+                age += f"max_rx_gap_ms={max(gaps)/1000:.2f} "
             print(f"fps={(received-last_received)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
                   f"cpu_pct={cpu_pct:.1f} "
                   f"sdk_video_drops={metrics['sdk_video_drops']} queue_video={metrics['queue_video']} "

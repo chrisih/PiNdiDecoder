@@ -69,6 +69,7 @@ class DrmNv12Output {
 	} bg_;
 
 	bool atomicEnabled_ = false;
+	bool pacePairs_ = false;
 	uint32_t propFb_ = 0, propCrtc_ = 0, propFence_ = 0;
 	std::array<uint32_t, 8> propGeom_{};
 
@@ -178,6 +179,7 @@ public:
 	~DrmNv12Output() { closeOutput(); }
 
 	int fd() const { return fd_; }
+	bool pacePairs() const { return pacePairs_; }
 	bool isAtomic() const { return atomicEnabled_; }
 	unsigned importedCount() const { return importedCount_; }
 
@@ -282,6 +284,9 @@ public:
 							 activeCrtc->width, activeCrtc->height, activeHz);
 				drmModeFreeCrtc(activeCrtc);
 			}
+			const double hz = needModeset ? refreshHz(chosenMode) : activeHz;
+			const char* pace = std::getenv("PINDI_HX_PACE");
+			pacePairs_ = pace && std::strcmp(pace, "1") == 0 && std::abs(hz - 2 * fps) < 0.02;
 			const char* atomicEnv = std::getenv("PINDI_DMABUF_ATOMIC");
 			atomicEnabled_ = (!atomicEnv || std::strcmp(atomicEnv, "0") != 0) && setupAtomic();
 			std::fprintf(stderr, "DMABUF presentation=%s (in-process v4l2_dmabuf)\n",
@@ -472,6 +477,9 @@ class V4l2DrmPipeline {
 	struct QueuedAu {
 		AlignedBufferPool::Block block{};
 		size_t size = 0;
+		// Opening HDMI for the first keyframe can outlast the queue budget.
+		// Keep SDK arrival for frame age, queue entry for backlog detection.
+		Clock::time_point received{};
 		Clock::time_point queued{};
 	};
 
@@ -700,6 +708,8 @@ class V4l2DrmPipeline {
 	void presenterLoop() {
 		pindi_rt_presentation_thread("[dmabuf]");
 		const uint64_t frameNs = uint64_t(rateD_) * 1000000000ULL / rateN_;
+		const bool pace = drm_.isAtomic() && drm_.pacePairs();
+		if (pace) std::fprintf(stderr, "DMABUF cadence=2:1\n");
 		uint64_t origin = 0, segFrames = 0, lastEnd = 0;
 		std::unique_lock<std::mutex> lock(presentMutex_);
 		for (;;) {
@@ -710,6 +720,16 @@ class V4l2DrmPipeline {
 			lock.unlock();
 
 			uint64_t startNs = 0;
+			// At twice the source rate, avoid a one-refresh flash followed by
+			// a three-refresh hold. Skip pacing on startup or during catch-up.
+			if (pace && lastEnd && framesPresented_.load() >= 10 && item.rxUs > 0) {
+				const uint64_t now = monotonicNs();
+				const uint64_t earliest = lastEnd + frameNs / 2 + 500000;
+				const int64_t ageUs = steadyUs(Clock::now()) - item.rxUs;
+				if (now < earliest && ageUs >= 0 &&
+					uint64_t(ageUs) * 1000 + earliest - now <= frameNs + 1000000)
+					sleepUntilNs(earliest);
+			}
 			if (!drm_.isAtomic()) {
 				const uint64_t now = monotonicNs();
 				if (!origin) origin = now;
@@ -798,7 +818,7 @@ class V4l2DrmPipeline {
 					return;
 				}
 				fast_copy::copy_wc_64b(outBufs_[idx].map, au.block.data, au.size);
-				const int64_t rxUs = steadyUs(au.queued);
+				const int64_t rxUs = steadyUs(au.received);
 				pool_.release(au.block);
 
 				v4l2_plane plane{};
@@ -1084,7 +1104,7 @@ public:
 				pool_.release(blk);
 				return SubmitResult::full;
 			}
-			inQueue_.push_back(QueuedAu{blk, total, receivedAt});
+			inQueue_.push_back(QueuedAu{blk, total, receivedAt, Clock::now()});
 			inBytes_ += total;
 		}
 		wakeDecode();

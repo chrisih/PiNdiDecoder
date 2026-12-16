@@ -209,6 +209,8 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm)
     bool started=false, resync=false, formatReported=false;
     const auto captureStart=Clock::now();
     auto lastVideo=captureStart;
+    Clock::duration maxReceiveGap{};
+    bool hadVideo=false;
     bool outageReported=false;
     int status=0;
     const auto downstreamFailed=[&]() {
@@ -245,9 +247,11 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm)
             NDIlib_recv_get_performance(receiver,nullptr,&dropped);
             const auto age=std::chrono::duration_cast<std::chrono::milliseconds>(oldestQueueAge(Clock::now())).count();
             std::fprintf(stderr,"receiver_stats packets=%u received=%u written=%u queue_age_ms=%lld flushes=%u resync_dropped=%u "
-                         "sdk_video_drops=%lld queue_video=%zu connections=%d\n",
+                         "sdk_video_drops=%lld queue_video=%zu connections=%d max_rx_gap_us=%lld\n",
                          count,received,writtenTotal(),(long long)age,flushes,resyncDropped,
-                         (long long)dropped.video_frames,queueDepth(),NDIlib_recv_get_no_connections(receiver));
+                         (long long)dropped.video_frames,queueDepth(),NDIlib_recv_get_no_connections(receiver),
+                         (long long)std::chrono::duration_cast<std::chrono::microseconds>(maxReceiveGap).count());
+            maxReceiveGap={};
             std::fflush(stderr);
             nextStats=Clock::now()+std::chrono::milliseconds(200);
         }
@@ -271,6 +275,8 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm)
         }
         if(result==NDIlib_frame_type_error) { status=1; break; }
         if(result!=NDIlib_frame_type_video) continue;
+        if(hadVideo) maxReceiveGap=std::max(maxReceiveGap,now-lastVideo);
+        hadVideo=true;
         lastVideo=now;
         outageReported=false;
         const unsigned fourcc=unsigned(video.FourCC);

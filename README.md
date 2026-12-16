@@ -123,6 +123,7 @@ Full NDI uses the SDK-to-ISP player on both boards.
 | Variable | Values | Effect |
 |---|---|---|
 | `PINDI_HX_PIPELINE` | `auto` (Pi 4B default), `ffmpeg` (other boards), `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
+| `PINDI_HX_PACE` | `0` (default), `1` | In direct HX with atomic DRM, smooth early picture changes when HDMI runs at twice the source rate (e.g. 59.94 Hz for 29.97 fps). This may cost one HDMI refresh of latency. Requires a rebuilt Advanced receiver. |
 | `PINDI_FULL_NDI_PLAYER` | `isp` (default), `standard`, `speedhq` | The ISP uses NV12 (4:2:0). Select `standard` to bypass it. `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
 | `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
 | `PINDI_ISP_DEPTH` | `2` (Pi 4B default), `3` (other boards) | Frames the ISP player queues before it shows the first ISP result. Depth 2 can show the picture up to one frame (33 ms at 30 fps) earlier, but leaves the ISP less slack. If the ISP does not return a frame within 2 s, the player exits and the service continues with the standard player. Use the same source to compare `age_p95_ms`, `queue_video` and `display_fps` at both depths. |
@@ -171,6 +172,20 @@ The in-process `v4l2_dmabuf` pipeline also reports `decode_p50_ms` and
 the decoded picture is dequeued. The rest of `age_*` is input queueing, the
 one-frame mailbox and the scanout wait. The web UI shows the decoder time when
 it is available.
+
+The HX receiver reports `max_rx_gap_ms` through the supervisor. This is the
+longest interval between SDK video deliveries in the latest receiver samples.
+Compare it with `max_frame_interval_ms` at HDMI. Their sample windows can
+differ by one receiver update. A large input gap can originate at the sender,
+on the network or in the receiver. Older receivers omit the metric.
+
+To test smoother playback, set `PINDI_HX_PACE=1` in the player service and
+look for `DMABUF cadence=2:1`. After ten presentations, the presenter can
+wait just past the intervening refresh before submitting an early picture.
+It skips the wait if the predicted age at submission exceeds one source
+period plus 1 ms. The decoder and its one-slot mailbox remain independent.
+The setting has no effect on FFmpeg, Full NDI or other refresh ratios.
+
 For end-to-end values, film a running clock on the sender screen and the HDMI
 output with one camera and compare the two times over several frames.
 
