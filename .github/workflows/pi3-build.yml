@@ -25,6 +25,8 @@ jobs:
       NDI_ACCEPT_EULA: ${{ vars.NDI_ACCEPT_EULA }}
     steps:
       - uses: actions/checkout@v4
+      - name: Test HX routing and queue accounting
+        run: python3 -B -m unittest discover -s experiments/advanced-hx -v
       - name: Validate SDK configuration
         run: |
           if [ -z "$NDI_SDK_URL" ]; then

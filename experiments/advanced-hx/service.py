@@ -16,7 +16,6 @@ BUNDLE = Path(os.environ.get("PINDI_ADVANCED_RUNTIME", str(TOOLS)))
 STREAM = re.compile(r"first stream=1920x1080 nominal=(\d+)/(\d+)$")
 SAVED_GOVERNORS = []
 STANDARD_PLAYER = "/usr/local/bin/pindi"
-# The newer playback paths are opt-in; the defaults keep the established behavior.
 HX_PIPELINES = ("ffmpeg", "auto", "direct")
 FULL_NDI_PLAYERS = ("isp", "standard", "speedhq")
 SPEEDHQ_THREADS = ("slice", "frame")
@@ -30,6 +29,22 @@ def read_choice(name, allowed, default):
         print(f"[advanced] ignoring {name}={value!r}; expected {'|'.join(allowed)}", file=sys.stderr, flush=True)
         return default
     return value
+
+
+def hx_pipeline():
+    # Use the same board family as the ARM64 release selector.
+    try:
+        model = Path("/proc/device-tree/model").read_bytes()
+    except OSError:
+        model = b""
+    default = "auto" if model.startswith(b"Raspberry Pi 4 Model B") else "ffmpeg"
+    return read_choice("PINDI_HX_PIPELINE", HX_PIPELINES, default)
+
+
+def pending_frames(written, displayed, dropped_stale):
+    # The receiver and HDMI counters are sampled on separate threads.
+    # A decoded picture replaced in the mailbox has also left the pipeline.
+    return max(0, written - displayed - dropped_stale)
 
 
 def enable_performance_governor():
@@ -193,10 +208,17 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
     decode_samples = []
     frame_period_ms = 1000 / 30
 
+    # One snapshot per presentation. Older renderers omit the drop counter.
+    presentation = (0, None)
+
     def frame_status(line):
+        nonlocal presentation
         parts = line.split(",")
         if len(parts) >= 3 and parts[0].isdecimal():
-            metrics["frames"] = int(parts[0])
+            shown = int(parts[0])
+            stale = int(parts[5]) if len(parts) >= 6 and parts[5].isdecimal() else None
+            presentation = (shown, stale)
+            metrics["frames"] = shown
             metrics["max_frame_interval_ns"] = max(metrics["max_frame_interval_ns"], int(parts[1]))
             metrics["max_present_ns"] = max(metrics["max_present_ns"], int(parts[2]))
             if len(parts) >= 4:
@@ -236,11 +258,13 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
             # Older receivers only report submitted packets.
             receiver_sample = (stats.get("received", stats["packets"]), stats["packets"],
                                stats.get("connections", 0), time.monotonic())
-            if "written" in stats and metrics["frames"]:
-                in_flight = max(0, stats["written"] - metrics["frames"])
+            shown, stale = presentation
+            if "written" in stats and shown and (stale is not None or not is_dmabuf):
+                in_flight = pending_frames(stats["written"], shown, stale or 0)
                 metrics["in_flight"] = in_flight
-                with age_lock:
-                    age_samples.append(stats.get("queue_age_ms", 0) + in_flight * frame_period_ms)
+                if mode != "v4l2_dmabuf":
+                    with age_lock:
+                        age_samples.append(stats.get("queue_age_ms", 0) + in_flight * frame_period_ms)
         else:
             if line.startswith(("No compatible active HDMI", "An active 1920x1080", "V4L2 H.264 crop")):
                 unsupported.set()
@@ -420,6 +444,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                 e_ages, age_samples[:] = list(age_samples), []
                 d_times, decode_samples[:] = list(decode_samples), []
             in_flight_str = f"in_flight={metrics['in_flight']} " if "in_flight" in metrics else ""
+            if presentation[1] is not None:
+                in_flight_str += f"dropped_stale={presentation[1]} "
             if m_ages:
                 age = (f"age_p50_ms={percentile(m_ages, 0.5):.1f} age_p95_ms={percentile(m_ages, 0.95):.1f} "
                        f"age_max_ms={max(m_ages):.1f} age_kind=measured {in_flight_str}")
@@ -541,7 +567,7 @@ def play_full_ndi(source, player, threads):
 
 
 def play_hx(source, pipeline):
-    """Play HX High: the opted-in direct pipeline first, then the established FFmpeg chain."""
+    """Select the HX High output and preserve explicit pipeline overrides."""
     dmabuf_enabled = os.environ.get("PINDI_DMABUF") != "0"
     if pipeline != "ffmpeg" and not dmabuf_enabled:
         print(f"[advanced] PINDI_DMABUF=0 overrides PINDI_HX_PIPELINE={pipeline}; using NV12 copy", flush=True)
@@ -568,17 +594,17 @@ def play_hx(source, pipeline):
 def main():
     enable_performance_governor()
     source = sys.argv[1]
-    hx_pipeline = read_choice("PINDI_HX_PIPELINE", HX_PIPELINES, "ffmpeg")
+    pipeline = hx_pipeline()
     full_ndi_player = read_choice("PINDI_FULL_NDI_PLAYER", FULL_NDI_PLAYERS, "isp")
     speedhq_threads = read_choice("PINDI_SPEEDHQ_THREADS", SPEEDHQ_THREADS, "slice")
-    paths = f"hx_pipeline={hx_pipeline} full_ndi_player={full_ndi_player}"
+    paths = f"hx_pipeline={pipeline} full_ndi_player={full_ndi_player}"
     if full_ndi_player == "speedhq":
         paths += f" speedhq_threads={speedhq_threads}"
     elif os.environ.get("PINDI_SPEEDHQ_THREADS"):
         paths += " (PINDI_SPEEDHQ_THREADS is ignored without PINDI_FULL_NDI_PLAYER=speedhq)"
     print(f"[advanced] playback paths: {paths}", flush=True)
     try:
-        play_hx(source, hx_pipeline)
+        play_hx(source, pipeline)
     except FullNdiSource as error:
         print(f"[advanced] {error}", flush=True)
         play_full_ndi(source, full_ndi_player, speedhq_threads)

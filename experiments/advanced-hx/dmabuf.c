@@ -249,8 +249,9 @@ static void *presenter_loop(void *unused) {
         pthread_mutex_lock(&lock);
         if(active>=0) release_slot_locked(active);
         active=next;
-        fprintf(stderr,"DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",++frames,
-                last_update?end-last_update:0,end-start);
+        // Preserve the age/decode columns for the common HDMI status parser.
+        fprintf(stderr,"DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",-1,-1,%" PRIu64 "\n",
+                ++frames,last_update?end-last_update:0,end-start,dropped_stale);
         last_update=end;
     }
     pthread_mutex_unlock(&lock);

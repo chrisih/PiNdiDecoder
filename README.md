@@ -65,11 +65,13 @@ Quality falls back to the standard player. Transient errors are handled by the
 existing service restart policy. The Advanced SDK runtime is obtained separately
 from its vendor.
 
-By default the Quality service plays HX through the FFmpeg DMA-BUF module
-(`output=dmabuf`) and falls back to NV12 copy (`output=nv12_copy`). An
-in-process V4L2 M2M + DRM Atomic pipeline (`pindi-advanced-hx-receive --drm`,
-`output=v4l2_dmabuf`) is available as an opt-in, see
-[Optional playback paths](#optional-playback-paths). It feeds compressed H.264
+On a Pi 4 Model B, Quality tries the in-process V4L2 M2M + DRM Atomic
+pipeline first (`pindi-advanced-hx-receive --drm`, `output=v4l2_dmabuf`).
+If unavailable or unable to start, it tries FFmpeg DMA-BUF (`output=dmabuf`)
+and then NV12 copy (`output=nv12_copy`). Pi 3 and unrecognized boards start
+with FFmpeg. See [Optional playback paths](#optional-playback-paths).
+
+The direct pipeline feeds compressed H.264
 Annex-B access units directly into `/dev/video10` (`bcm2835-codec`), exports
 `V4L2_PIX_FMT_NV12` capture buffers as DMA-BUFs into `vc4` DRM with
 `OUT_FENCE_PTR` scanout synchronization, and skips the `ffmpeg` subprocess, pipe
@@ -115,13 +117,12 @@ with `display_fps`, `age_p50_ms` and `lost_pct` in the `fps=` line.
 
 ### Optional playback paths
 
-By default the Quality service keeps the established playback paths: the FFmpeg
-DMA-BUF module (or NV12 copy) for HX and the SDK-to-ISP player for Full NDI. Two
-newer paths are opt-in and selected with environment variables of the service:
+Use player service environment variables to override the board defaults.
+Full NDI uses the SDK-to-ISP player on both boards.
 
 | Variable | Values | Effect |
 |---|---|---|
-| `PINDI_HX_PIPELINE` | `ffmpeg` (default), `auto`, `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
+| `PINDI_HX_PIPELINE` | `auto` (Pi 4B default), `ffmpeg` (other boards), `direct` | `auto` tries the in-process V4L2 M2M + DRM pipeline first (receiver built with libdrm, `--check-drm` succeeds) and continues with the FFmpeg DMA-BUF module and NV12 copy if it is unavailable or fails. `direct` allows only that pipeline; if it is unavailable or fails, the service exits and systemd restarts it. |
 | `PINDI_FULL_NDI_PLAYER` | `isp` (default), `standard`, `speedhq` | The ISP uses NV12 (4:2:0). Select `standard` to bypass it. `speedhq` plays Full NDI with `pindi-advanced-speedhq`. The standard player takes over if the player is not built, `--check` fails, or it rejects the source format. |
 | `PINDI_SPEEDHQ_THREADS` | `slice` (default), `frame` | Threading mode of the SpeedHQ player. Ignored unless `PINDI_FULL_NDI_PLAYER=speedhq`. |
 | `PINDI_ISP_DEPTH` | `2` (Pi 4B default), `3` (other boards) | Frames the ISP player queues before it shows the first ISP result. Depth 2 can show the picture up to one frame (33 ms at 30 fps) earlier, but leaves the ISP less slack. If the ISP does not return a frame within 2 s, the player exits and the service continues with the standard player. Use the same source to compare `age_p95_ms`, `queue_video` and `display_fps` at both depths. |
@@ -158,7 +159,12 @@ not included. The standard player, the SpeedHQ player and the in-process HX
 `v4l2_dmabuf` pipeline (`age_kind=measured`) measure each frame directly via V4L2
 timestamp propagation and KMS out-fence completion. The fallback FFmpeg HX
 pipeline cannot follow a frame through FFmpeg and reports an estimate
-(`age_kind=estimate`): queue age plus frames between pipe and display.
+(`age_kind=estimate`) based on queue age and the number of pictures in flight.
+The DMA-BUF renderer reports `dropped_stale`, the cumulative number of
+decoded pictures replaced before scanout. The estimate subtracts those
+pictures as well as displayed frames from the pipe write count. An older
+DMA-BUF module without this counter cannot supply a reliable estimate.
+The direct path uses measured timestamps independently of these counters.
 `max_frame_interval_ms` and `max_present_ms` are maxima of the last interval.
 The in-process `v4l2_dmabuf` pipeline also reports `decode_p50_ms` and
 `decode_p95_ms`: the time from queuing an access unit on the V4L2 decoder until
@@ -169,11 +175,10 @@ For end-to-end values, film a running clock on the sender screen and the HDMI
 output with one camera and compare the two times over several frames.
 
 To compare the HX pipelines on your hardware, run the Quality profile for a few
-minutes with the default (`PINDI_HX_PIPELINE=ffmpeg`, `age_kind=estimate`) and
+minutes with `PINDI_HX_PIPELINE=ffmpeg` (`age_kind=estimate`) and
 then with `PINDI_HX_PIPELINE=auto` (`output=v4l2_dmabuf`, `age_kind=measured`),
 and compare `display_fps`, `age_p50_ms`, `age_p95_ms`, `cpu_pct` and the
-camera measurement. The default stays `ffmpeg` until such measurements favor
-the direct pipeline.
+camera measurement. Check the actual `output` field after each start.
 
 `PINDI_HDMI_REFRESH` (20–120) makes the standard and SpeedHQ players prefer an
 HDMI mode with that refresh rate, for example `30` or `60`.

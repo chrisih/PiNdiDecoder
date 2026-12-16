@@ -739,8 +739,8 @@ class V4l2DrmPipeline {
 			activeSlot_ = item.slot;
 			const uint64_t n = ++framesPresented_;
 			const int64_t ageUs = item.rxUs > 0 ? std::max<int64_t>(0, doneSteadyUs - item.rxUs) : -1;
-			std::fprintf(stderr, "DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRId64 ",%" PRId64 "\n",
-						 n, lastEnd ? (endNs - lastEnd) : uint64_t(0), endNs - startNs, ageUs, item.decodeUs);
+			std::fprintf(stderr, "DMABUF,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRId64 ",%" PRId64 ",%" PRIu64 "\n",
+						 n, lastEnd ? (endNs - lastEnd) : uint64_t(0), endNs - startNs, ageUs, item.decodeUs, droppedStale_.load());
 			lastEnd = endNs;
 			wakeDecode();
 		}
