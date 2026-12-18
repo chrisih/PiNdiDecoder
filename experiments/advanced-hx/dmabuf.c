@@ -153,6 +153,7 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
         errno=ENODEV;
         fail("No compatible active HDMI NV12 plane");
     }
+    if(drmSetMaster(drm)!=0) fail("acquire DRM master");
     geometry_values[1]=top;
     drmModeCrtcPtr crtc=drmModeGetCrtc(drm,crtc_id);
     if(!crtc || !crtc->mode_valid || crtc->width!=width || crtc->height!=height+2u*top ||
@@ -299,6 +300,7 @@ static void shutdown_plane_unlocked(int expected_fd) {
             system_ioctl(drm,DRM_IOCTL_GEM_CLOSE,&g);
         }
     }
+    drmDropMaster(drm);
     close(drm);
     memset(slots,0,sizeof(slots));
     origin=0;

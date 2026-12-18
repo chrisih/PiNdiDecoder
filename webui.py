@@ -46,7 +46,22 @@ def core_clock_locked_by_uart():
     return _uart_core_lock
 def active():
     return ctl("is-active","--quiet",SERVICE,check=False).returncode==0
+STATUS_TTL_SECONDS = 2.0
+_status_lock = threading.Lock()
+_status_snapshot = {}
+_status_expires_at = 0.0
+
+
 def live_status():
+    global _status_snapshot, _status_expires_at
+    with _status_lock:
+        if time.monotonic() >= _status_expires_at:
+            _status_snapshot = collect_live_status()
+            _status_expires_at = time.monotonic() + STATUS_TTL_SECONDS
+        return _status_snapshot.copy()
+
+
+def collect_live_status():
     props=ctl("show",SERVICE,"-p","MainPID","-p","ActiveState","-p","NRestarts").stdout
     values=dict(line.split("=",1) for line in props.splitlines() if "=" in line)
     result={"service":values.get("ActiveState","unknown"),"restarts":values.get("NRestarts","0"),"metrics":{}}
@@ -455,7 +470,7 @@ class Handler(BaseHTTPRequestHandler):
             status="Aktiv" if active() else "Gestoppt"
             audio_checked="checked" if audio_enabled() else ""
             autostart="checked" if ctl("is-enabled","--quiet",SERVICE,check=False).returncode==0 else ""
-            version=html.escape(player_version())
+            version=html.escape(installed_player_version)
         self.reply(200,'''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiNdiDecoder</title><style>
 *{box-sizing:border-box}body{margin:0;background:#10181d;color:#eef6f5;font:16px/1.5 system-ui,sans-serif}
 main{max-width:880px;margin:auto;padding:clamp(16px,4vw,40px)}h1{font-size:clamp(2rem,6vw,3rem);letter-spacing:-.05em;margin:0}
@@ -588,6 +603,7 @@ except (OSError,ValueError,AttributeError): pass
 def shutdown(signum,frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM,shutdown)
+installed_player_version = player_version()
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
 cec_stop=threading.Event()
 try:

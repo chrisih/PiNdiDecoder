@@ -408,7 +408,7 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
     return output->failed() || invalid || !count || std::fflush(stdout)!=0;
 }
 int main(int argc,char** argv) {
-    if(argc==2 && std::strcmp(argv[1],"--check-drm")==0) return 0;
+    if(argc==2 && std::strcmp(argv[1],"--check-drm")==0) return hx_direct::V4l2DrmPipeline::checkDevices();
     const bool directDrm=(argc==3 && std::strcmp(argv[1],"--drm")==0);
     const bool hevc=argc==3 && std::strcmp(argv[1],"--hevc-pipe")==0;
     if(!directDrm && argc!=3) {

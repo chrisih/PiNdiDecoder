@@ -103,7 +103,7 @@ def supports_direct_v4l2_drm():
     env = dict(os.environ, LD_LIBRARY_PATH=str(BUNDLE))
     try:
         probe = subprocess.run([receiver, "--check-drm"], env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                               stdout=subprocess.DEVNULL, timeout=3)
         return probe.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

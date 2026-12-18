@@ -60,6 +60,7 @@ class DrmNv12Output {
 	uint32_t connector_ = 0, crtc_ = 0, plane_ = 0;
 	unsigned crtcIndex_ = 0;
 	bool ownsMaster_ = false;
+	bool planeActive_ = false;
 	bool modeset_ = false;
 	drmModeCrtc* savedCrtc_ = nullptr;
 	struct DumbBg {
@@ -185,7 +186,7 @@ public:
 
 	enum class OpenStatus { ok, unsupported, error };
 
-	OpenStatus openOutput(int rateN, int rateD) {
+	OpenStatus openOutput(int rateN, int rateD, bool probeOnly = false) {
 		const double fps = (rateN > 0 && rateD > 0) ? double(rateN) / rateD : 30.0;
 		const double pref = preferredRefresh();
 
@@ -251,7 +252,9 @@ public:
 				continue;
 			}
 			fd_ = candidate;
-			if (!findNv12Plane(fd_, crtcIndex_)) {
+			uint64_t prime = 0;
+			if (drmGetCap(fd_, DRM_CAP_PRIME, &prime) != 0 || !(prime & DRM_PRIME_CAP_IMPORT) ||
+				!findNv12Plane(fd_, crtcIndex_)) {
 				closeOutput();
 				return OpenStatus::unsupported;
 			}
@@ -261,20 +264,35 @@ public:
 									 !(activeCrtc->mode.flags & DRM_MODE_FLAG_INTERLACE);
 			const double activeHz = activeCrtc ? refreshHz(activeCrtc->mode) : 0.0;
 			const bool needModeset = !active1080p || (pref > 0.0 && std::abs(activeHz - pref) > 0.5);
+			if (needModeset && (!hasMode || chosenMode.hdisplay != kWidth || chosenMode.vdisplay != kHeight ||
+								(chosenMode.flags & DRM_MODE_FLAG_INTERLACE))) {
+				if (activeCrtc) drmModeFreeCrtc(activeCrtc);
+				closeOutput();
+				return OpenStatus::unsupported;
+			}
+			if (probeOnly) {
+				const bool outFence = setupAtomic();
+				std::fprintf(stderr, "DRM probe: card=%s crtc=%u plane=%u active_1080p=%s modeset_required=%s out_fence=%s\n",
+							 path.c_str(), crtc_, plane_, active1080p ? "yes" : "no",
+							 needModeset ? "yes" : "no", outFence ? "yes" : "no");
+				if (activeCrtc) drmModeFreeCrtc(activeCrtc);
+				closeOutput();
+				return OpenStatus::ok;
+			}
+			if (drmSetMaster(fd_) != 0) {
+				std::perror("DMABUF cannot acquire DRM master");
+				if (activeCrtc) drmModeFreeCrtc(activeCrtc);
+				closeOutput();
+				return OpenStatus::error;
+			}
+			ownsMaster_ = true;
 			if (needModeset) {
-				if (!hasMode || chosenMode.hdisplay != kWidth || chosenMode.vdisplay != kHeight ||
-					(chosenMode.flags & DRM_MODE_FLAG_INTERLACE)) {
-					if (activeCrtc) drmModeFreeCrtc(activeCrtc);
-					closeOutput();
-					return OpenStatus::unsupported;
-				}
-				if (drmSetMaster(fd_) != 0 || !allocateBackground() ||
+				if (!allocateBackground() ||
 					drmModeSetCrtc(fd_, crtc_, bg_.fb, 0, 0, &connector_, 1, &chosenMode) != 0) {
 					if (activeCrtc) drmModeFreeCrtc(activeCrtc);
 					closeOutput();
 					return active1080p ? OpenStatus::error : OpenStatus::unsupported;
 				}
-				ownsMaster_ = true;
 				modeset_ = true;
 				savedCrtc_ = activeCrtc;
 				std::fprintf(stderr, "DMABUF HDMI modeset %ux%u %.3f Hz\n",
@@ -371,6 +389,7 @@ public:
 			ok = ok && drmModeAtomicAddProperty(req, crtc_, propFence_, reinterpret_cast<uintptr_t>(&fence)) >= 0;
 			const int commitRc = ok ? drmModeAtomicCommit(fd_, req, DRM_MODE_ATOMIC_NONBLOCK, nullptr) : -1;
 			drmModeAtomicFree(req);
+			if (commitRc == 0) planeActive_ = true;
 			if (commitRc < 0 || fence < 0) {
 				if (fence >= 0) close(fence);
 				return false;
@@ -384,13 +403,16 @@ public:
 		if (drmModeSetPlane(fd_, plane_, crtc_, fb, 0, 0, 0, kWidth, kHeight,
 							0, 0, kWidth << 16, kHeight << 16) < 0)
 			return false;
+		planeActive_ = true;
 		return waitVblank();
 	}
 
 	void disablePlane() {
-		if (fd_ < 0 || !plane_) return;
-		if (drmModeSetPlane(fd_, plane_, crtc_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0)
+		if (fd_ < 0 || !planeActive_) return;
+		if (drmModeSetPlane(fd_, plane_, crtc_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0) {
+			planeActive_ = false;
 			waitVblank();
+		}
 	}
 
 	void closeOutput() {
@@ -418,7 +440,7 @@ public:
 		close(fd_);
 		fd_ = -1;
 		connector_ = crtc_ = plane_ = 0;
-		ownsMaster_ = modeset_ = atomicEnabled_ = false;
+		ownsMaster_ = planeActive_ = modeset_ = atomicEnabled_ = false;
 	}
 };
 
@@ -581,7 +603,7 @@ class V4l2DrmPipeline {
 				const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
 										  ? cap.device_caps
 										  : cap.capabilities;
-				if ((caps & V4L2_CAP_VIDEO_M2M_MPLANE) &&
+				if ((caps & V4L2_CAP_VIDEO_M2M_MPLANE) && (caps & V4L2_CAP_STREAMING) &&
 					hasFormat(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_H264) &&
 					hasFormat(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12)) {
 					std::fprintf(stderr, "DMABUF V4L2 decoder=%s card=%s\n",
@@ -946,6 +968,21 @@ class V4l2DrmPipeline {
 	}
 
 public:
+	static int checkDevices() {
+		const int decoder = openDecoderDevice();
+		if (decoder < 0) {
+			std::fputs("DRM probe: no streaming V4L2 H.264 decoder with NV12 capture\n", stderr);
+			return 1;
+		}
+		close(decoder);
+		DrmNv12Output output;
+		if (output.openOutput(30, 1, true) != DrmNv12Output::OpenStatus::ok) {
+			std::fputs("DRM probe: no compatible HDMI CRTC and NV12 plane with PRIME import\n", stderr);
+			return 1;
+		}
+		return 0;
+	}
+
 	enum class SubmitResult { queued, full, failed };
 	using Result = SubmitResult;
 

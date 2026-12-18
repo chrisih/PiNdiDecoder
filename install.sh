@@ -175,7 +175,9 @@ if [[ -n $advanced_sdk ]]; then
   deps=$(ldd "$stage/pindi-advanced-hx-receive")
   grep -Fq "$stage/libndi_advanced.so.6" <<< "$deps"
   if grep -q 'not found' <<< "$deps"; then echo "$deps"; exit 1; fi
-  LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-hx-receive" --check-drm
+  if ! LD_LIBRARY_PATH="$stage" "$stage/pindi-advanced-hx-receive" --check-drm; then
+    echo "Warning: direct V4L2/DRM output is unavailable on the current system; playback will probe again." >&2
+  fi
   isp_source="$tmp/player/advanced-speedhq/isp.cpp"
   if [[ ! -f $isp_source ]]; then isp_source="$script_dir/experiments/sdk-isp/player.cpp"; fi
   if [[ -f $isp_source ]]; then
