@@ -47,7 +47,3 @@ separately from queue_video, the receiver's own compressed packet queue.
 PINDI_HX_PACE=1 optionally spaces early atomic presentations when HDMI
 runs at twice the source frame rate. The same age budget applies to both
 hardware paths.
-
-After 750 ms of silence in an established HEVC connection, the receiver
-requests a keyframe once for that gap. The existing delayed retry applies
-afterward. The SDK receiver and the player retain their original lifetime.
