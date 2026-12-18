@@ -191,6 +191,11 @@ if [[ -n $advanced_sdk ]]; then
       -isystem "$(dirname "$header")" "$hevc_source" $hevc_flags -o "$stage/pindi-hevc-test"; then
       echo "Warning: HEVC DRM player could not be built." >&2
       rm -f "$stage/pindi-hevc-test"
+    elif ! "$stage/pindi-hevc-test" --check; then
+      echo "Warning: local FFmpeg has no HEVC DRM PRIME decoder." >&2
+      rm -f "$stage/pindi-hevc-test"
+    else
+      echo "HEVC DRM PRIME decoder compiled and validated."
     fi
   fi
   # Optional direct Full NDI (SpeedHQ) player; the service falls back to the standard player without it.
@@ -220,6 +225,11 @@ fi
 echo "$deps"
 if grep -q 'not found' <<< "$deps"; then echo "Missing runtime dependencies"; exit 1; fi
 if ((check)); then
+  if [[ -n $std_lib ]]; then
+    LD_LIBRARY_PATH="$tmp/standard-runtime" python3 "$tmp/player/systemd/pindi_admin.py" validate "$artifact"
+  else
+    python3 "$tmp/player/systemd/pindi_admin.py" validate "$artifact"
+  fi
   echo "Validation complete. The release and selected SDKs are ready to install."
   exit 0
 fi

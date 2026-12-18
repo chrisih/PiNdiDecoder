@@ -469,6 +469,10 @@ def recover_boot():
 if __name__ == "__main__":
     if sys.argv[1:] == ["recover"]:
         recover_boot()
+    elif len(sys.argv) == 3 and sys.argv[1] == "validate":
+        with Path(sys.argv[2]).open("rb") as stream:
+            bundle = read_bundle(stream.read(32 * 1024**2 + 1))
+        preflight(bundle)
     elif len(sys.argv) in (3, 4) and sys.argv[1] in ("install", "update"):
         installer = sys.argv[1] == "install"
         archive_path = Path(sys.argv[2])
