@@ -54,3 +54,15 @@ Main and the installed player are outside the release-candidate tests.
 * Persistent Pi directory: /home/pi/.local/state/pindi-hevc-release/f1f2dd5. Re-run build-checkpoint.sh and package-checkpoint.sh from there. The matched test artifact is release-candidate.tar.gz, SHA-256 3589e4dc9b89f04be81b076490b6d3aef712cf032fca672f13fbc75f53e5fab4.
 * The next test is quality-checkpoint.sh in the same directory. Check quality-checkpoint.log and quality-raw.log before repeating it.
 * Installer check mode does not start the player. A populated boot test and an actual sender interruption remain pending.
+
+## Boot test in progress
+
+The 35-second Quality smoke test selected HEVC hardware and atomic DRM.
+The isolated pindi-hevc-rc services in /var/tmp/pindi-hevc-rc reached 29.97 fps.
+The boot checkpoint now has an intentionally damaged HEVC executable and
+the transaction journal. After reboot, compare old-boot-id with the live
+boot ID, confirm recovery removed the journal and compare the restored
+decoder with staged/pindi-hevc-test. Read the boot journal for recovery
+ordering and output=hevc_dmabuf. Test logs and boot-checkpoint.sh are in
+the persistent Pi directory above. Stop and disable the four test units
+before clearing the test setup.
