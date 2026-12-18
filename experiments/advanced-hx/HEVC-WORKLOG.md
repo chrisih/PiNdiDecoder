@@ -80,3 +80,12 @@ Boot and build logs are copied to Messungen/Pi4-HEVC-Release-Kandidat.
 The remaining manual test is a genuine sender stop/restart. Baseline
 service state before that test was MainPID 1166, NRestarts 0. Read the
 pindi-hevc-rc-player boot journal and outage-before.txt.
+
+The sender-stop capture is armed in the isolated service boot journal.
+Run collect-outage.sh in the persistent Pi directory to compare the
+before/after process IDs and display counters. A three-minute systemd
+timer runs finish-outage.sh, preserves the journal and summary in the same
+persistent directory, then removes the isolated player, web and recovery
+units. The timer and manual test do not change the production installation.
+If no sender outage is recorded before cleanup, rerun the isolated setup
+in a fresh namespace or remove the old test directory after saving its logs.
