@@ -66,3 +66,17 @@ decoder with staged/pindi-hevc-test. Read the boot journal for recovery
 ordering and output=hevc_dmabuf. Test logs and boot-checkpoint.sh are in
 the persistent Pi directory above. Stop and disable the four test units
 before clearing the test setup.
+
+## Boot test passed
+
+After the real reboot, recovery finished at boot +14.95 s, before the
+player started at +26.84 s. Recovery removed the transaction journal and
+restored the decoder byte-for-byte (SHA-256 begins 7c49b67a). The saved
+KGRLAPTOP selection resumed with HEVC stateless decode on /dev/video19 and
+29.97 HDMI fps. The web, recovery and player units all reported active.
+The original installed services and files were outside this test.
+
+Boot and build logs are copied to Messungen/Pi4-HEVC-Release-Kandidat.
+The remaining manual test is a genuine sender stop/restart. Baseline
+service state before that test was MainPID 1166, NRestarts 0. Read the
+pindi-hevc-rc-player boot journal and outage-before.txt.
