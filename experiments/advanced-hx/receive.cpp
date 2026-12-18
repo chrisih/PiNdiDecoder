@@ -248,12 +248,15 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
     while(runningSignal && Clock::now()<deadline && !downstreamFailed()) {
         if(service && Clock::now()>=nextStats) {
             NDIlib_recv_performance_t dropped{};
+            NDIlib_recv_queue_t sdkQueue{};
+            NDIlib_recv_get_queue(receiver,&sdkQueue);
             NDIlib_recv_get_performance(receiver,nullptr,&dropped);
             const auto age=std::chrono::duration_cast<std::chrono::milliseconds>(oldestQueueAge(Clock::now())).count();
             std::fprintf(stderr,"receiver_stats packets=%u received=%u written=%u queue_age_ms=%lld flushes=%u resync_dropped=%u "
-                         "sdk_video_drops=%lld queue_video=%zu connections=%d max_rx_gap_us=%lld\n",
+                         "sdk_video_drops=%lld queue_video=%zu connections=%d sdk_queue_video=%lld max_rx_gap_us=%lld\n",
                          count,received,writtenTotal(),(long long)age,flushes,resyncDropped,
                          (long long)dropped.video_frames,queueDepth(),NDIlib_recv_get_no_connections(receiver),
+                         (long long)sdkQueue.video_frames,
                          (long long)std::chrono::duration_cast<std::chrono::microseconds>(maxReceiveGap).count());
             maxReceiveGap={};
             std::fflush(stderr);

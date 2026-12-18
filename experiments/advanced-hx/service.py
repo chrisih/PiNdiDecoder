@@ -503,6 +503,8 @@ def play(source, direct=False, *, mode=None, stop=None, handoff=None):
                 age += f"decode_p50_ms={percentile(d_times, 0.5):.1f} decode_p95_ms={percentile(d_times, 0.95):.1f} "
             if gaps:
                 age += f"max_rx_gap_ms={max(gaps)/1000:.2f} "
+            if "sdk_queue_video" in metrics:
+                age += f"sdk_queue_video={metrics['sdk_queue_video']} "
             print(f"fps={(received-last_received)/elapsed:.2f} display_fps={(frames-last_frames)/elapsed:.2f} "
                   f"cpu_pct={cpu_pct:.1f} "
                   f"sdk_video_drops={metrics['sdk_video_drops']} queue_video={metrics['queue_video']} "

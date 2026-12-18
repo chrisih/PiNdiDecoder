@@ -30,7 +30,19 @@ Set PINDI_HEVC=0 in the player service to disable this route. H.264 and
 Full NDI keep their existing routes. A player update through the web UI
 does not rebuild locally provisioned Advanced binaries.
 
-HEVC decodes and presents on one thread. H.264 uses a separate presentation
-thread. PINDI_HX_PACE=1 optionally spaces early atomic presentations when
-HDMI runs at twice the source frame rate. The same age budget applies to
-both hardware paths. Evaluate pacing with the actual sender and screen.
+HEVC uses a separate presentation thread and retains at most one waiting
+decoded frame. A newer decoded frame can replace that waiting frame. The
+decoder still handles its own reference frames. Already submitted and scanned
+frames remain referenced until the display no longer needs them.
+
+DMABUF lines include decode time (packet submission to decoded frame) and
+the cumulative count of replaced decoded frames. Set PINDI_HEVC_TIMING=1 to
+also log HEVC_TIMING records with frame number, SDK receipt to decoder output,
+decoder output to import start, and framebuffer import duration in
+microseconds. The regular presentation duration includes atomic commit and
+out-fence waiting. In service logs, sdk_queue_video samples the SDK queue
+separately from queue_video, the receiver's own compressed packet queue.
+
+PINDI_HX_PACE=1 optionally spaces early atomic presentations when HDMI
+runs at twice the source frame rate. The same age budget applies to both
+hardware paths.
