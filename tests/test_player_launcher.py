@@ -38,7 +38,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_bad_json_does_not_launch(self):
         with patch.object(launcher.Path, "read_text", return_value="{"), patch.object(launcher.os, "execve") as execute:
-            self.assertEqual(launcher.main(), 0)
+            self.assertEqual(launcher.main(), 78)
             execute.assert_not_called()
 
 

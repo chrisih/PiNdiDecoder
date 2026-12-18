@@ -14,6 +14,8 @@ PLAYER = "/usr/local/bin/pindi"
 
 
 def command(selection):
+    if not isinstance(selection, dict):
+        raise ValueError("Invalid selection")
     source = selection.get("source")
     profile = selection.get("profile")
     if not isinstance(source, str) or not source.strip() or len(source) > 512 or "\x00" in source:
@@ -28,7 +30,7 @@ def main():
         args, bandwidth = command(json.loads(Path("/var/lib/pindi/selection.json").read_text()))
     except (OSError, ValueError, AttributeError) as exc:
         print(f"Invalid player configuration: {exc}", file=sys.stderr)
-        return 0
+        return 78
     env = os.environ.copy()
     env["PINDI_BANDWIDTH"] = bandwidth
     os.execve(PLAYER, args, env)

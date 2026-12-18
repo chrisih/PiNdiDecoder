@@ -1,0 +1,12 @@
+[Unit]
+Description=PiNdiDecoder Web UI
+After=network-online.target avahi-daemon.service pindi-recovery.service
+Requires=pindi-recovery.service
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target

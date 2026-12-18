@@ -35,13 +35,18 @@ if [[ -z $artifact ]]; then
   gh run download "$run" -R "$repo" -n pindi-pi3b-arm64-bookworm -D "$tmp"
   artifact="$tmp/pindi-pi3b-arm64-bookworm.tar.gz"
 fi
-mkdir "$tmp/player"
-tar -xzf "$artifact" -C "$tmp/player"
-test -f "$tmp/player/pindi"
-# Require a matched service bundle before touching installed components.
-for file in webui.py systemd/player-launch.py systemd/pindi-player.service; do
-  test -f "$tmp/player/$file" || { echo "Artifact lacks $file; use a complete service-enabled build."; exit 1; }
-done
+# Extract only the regular, unique transaction helper from the trusted artifact.
+# It validates the complete bundle before touching any installed player files.
+python3 - "$artifact" "$tmp/pindi_admin.py" <<'PYTHON'
+import pathlib, sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    entries = [m for m in archive if m.name in ("systemd/pindi_admin.py", "./systemd/pindi_admin.py")]
+    if len(entries) != 1 or not entries[0].isfile() or entries[0].size > 1024**2:
+        raise SystemExit("Artifact lacks a valid transaction helper")
+    data = archive.extractfile(entries[0]).read()
+    compile(data, sys.argv[2], "exec")
+    pathlib.Path(sys.argv[2]).write_bytes(data)
+PYTHON
 # Reuse an already installed NDI v6 runtime on updates.
 if ! ldconfig -p | grep 'libndi.so.6 ' >/dev/null; then
   cd "$tmp"
@@ -58,16 +63,10 @@ else
   echo "Existing NDI v6 runtime found; skipping SDK installation."
 fi
 sudo systemctl enable --now avahi-daemon
-web_active=0
-player_active=0
-if sudo systemctl is-active --quiet pindi-webui; then web_active=1; fi
-if sudo systemctl is-active --quiet pindi-player; then player_active=1; fi
-if ((web_active)); then sudo systemctl stop pindi-webui; fi
-if ((player_active)); then sudo systemctl stop pindi-player; fi
-sudo install -m755 "$tmp/player/pindi" /usr/local/bin/pindi
-deps=$(ldd /usr/local/bin/pindi)
-echo "$deps"
-if grep -q 'not found' <<< "$deps"; then echo "Missing runtime dependencies"; exit 1; fi
+# The helper snapshots files and service states, verifies the candidate,
+# and rolls back automatically on failure. No player service is enabled
+# on a first install or a legacy migration.
+sudo python3 "$tmp/pindi_admin.py" install "$artifact"
 if ((wired)); then
   cfg=/boot/firmware/config.txt
   test -f "$cfg"
@@ -77,32 +76,10 @@ if ((wired)); then
   fi
   echo "Radio settings take effect after reboot. Backup: $cfg.pindi-backup"
 fi
-# Install web controller as an optional manually started service.
-sudo install -d -m755 /usr/local/lib/pindi
-sudo install -m644 "$tmp/player/systemd/player-launch.py" /usr/local/lib/pindi/player-launch.py
-sudo install -m644 "$tmp/player/systemd/pindi-player.service" /etc/systemd/system/pindi-player.service
-sudo install -m755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui
-sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
-[Unit]
-Description=PiNdiDecoder Web UI
-After=network-online.target avahi-daemon.service
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui
-Restart=on-failure
-UMask=0077
-NoNewPrivileges=true
-[Install]
-WantedBy=multi-user.target
-UNIT
-sudo systemctl daemon-reload
-if ((player_active)); then sudo systemctl start pindi-player; fi
-if ((web_active)); then sudo systemctl start pindi-webui; fi
-# Legacy selections are not automatically started: explicit Start enables autostart.
 echo "Web UI: sudo systemctl start pindi-webui"
 echo "Password: sudo cat /var/lib/pindi/web-token"
 echo "Installed. Run: pindi --list"
 echo "HDMI: sudo pindi --play SOURCE"
 echo "Experimental H264 hardware: sudo pindi --hwdec --play SOURCE"
 echo "Benchmark: pindi 'exact source name'"
-pindi --list
+pindi --list || echo "Installation committed; source discovery failed."
