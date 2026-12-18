@@ -216,6 +216,7 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
     Clock::duration maxReceiveGap{};
     bool hadVideo=false;
     bool outageReported=false;
+    bool earlyKeyframe=false;
     int status=0;
     const auto downstreamFailed=[&]() {
         if(directDrm) return direct && direct->failed();
@@ -262,10 +263,16 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
             std::fflush(stderr);
             nextStats=Clock::now()+std::chrono::milliseconds(200);
         }
-        if(Clock::now()>=nextKeyframeRequest && NDIlib_recv_get_no_connections(receiver)>0) {
-            std::fprintf(stderr,"requested_keyframe reason=%s\n",resync?"backlog_resync":"no_video");
+        const auto keyframeNow=Clock::now();
+        const bool hevcGap=hevc && started && !resync && !earlyKeyframe &&
+            keyframeNow-lastVideo>=std::chrono::milliseconds(750);
+        if((keyframeNow>=nextKeyframeRequest || hevcGap) &&
+           NDIlib_recv_get_no_connections(receiver)>0) {
+            std::fprintf(stderr,"requested_keyframe reason=%s\n",
+                         hevcGap?"hevc_short_silence":resync?"backlog_resync":"no_video");
             NDIlib_recv_request_keyframe(receiver);
-            nextKeyframeRequest=Clock::now()+std::chrono::seconds(resync?1:5);
+            earlyKeyframe=earlyKeyframe || hevcGap;
+            nextKeyframeRequest=keyframeNow+std::chrono::seconds(resync?1:5);
         }
         NDIlib_video_frame_v2_t video{};
         auto result=NDIlib_recv_capture_v3(receiver,&video,nullptr,nullptr,100);
@@ -286,6 +293,7 @@ static int capture(NDIlib_recv_instance_t receiver, int seconds, bool directDrm,
         hadVideo=true;
         lastVideo=now;
         outageReported=false;
+        earlyKeyframe=false;
         const unsigned fourcc=unsigned(video.FourCC);
         const bool progressive=video.frame_format_type==NDIlib_frame_format_type_progressive;
         const bool passthrough=!isSpeedhq(fourcc) && progressive;

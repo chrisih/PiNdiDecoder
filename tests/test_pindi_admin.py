@@ -177,6 +177,27 @@ class TransactionTests(unittest.TestCase):
         self.assert_old()
         self.assertEqual(self.calls, [("daemon-reload",)])
 
+    def test_boot_recovery_accepts_journal_without_hevc_entry(self):
+        target = self.files["webui.py"][0]
+        real = admin.atomic_write
+        hevc = admin.ROOT / "pindi-hevc-test"
+        hevc.write_bytes(b"existing HEVC player")
+
+        def interrupt(path, data, mode):
+            real(path, data, mode)
+            if path == target:
+                raise KeyboardInterrupt()
+
+        with patch.object(admin, "ADVANCED", {"pindi-hevc-test": (hevc, 0o755, 100)}):
+            with patch.object(admin, "atomic_write", side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    admin.apply_bundle(self.bundle, "new")
+            journal = json.loads((admin.ROOT / "transaction.json").read_text())
+            self.assertNotIn("pindi-hevc-test", journal["files"])
+            admin.recover_boot()
+        self.assertEqual(hevc.read_bytes(), b"existing HEVC player")
+        self.assert_old()
+
     def test_failed_rollback_retains_journal_and_blocks_next_update(self):
         real = admin.atomic_write
         target = self.files["webui.py"][0]

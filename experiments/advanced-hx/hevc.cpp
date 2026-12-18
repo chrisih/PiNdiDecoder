@@ -84,6 +84,7 @@ struct Player {
     Framebuffer current, next;
     std::mutex mutex;
     std::condition_variable ready;
+    std::condition_variable space;
     std::thread presenter;
     std::atomic<bool> failed{false};
     bool finished = false;
@@ -130,10 +131,12 @@ struct Player {
                 decode = pendingDecodeUs;
                 stale = replaced;
             }
+            space.notify_one();
             const auto importStart = hx_direct::monotonicNs();
             if (!next.import(hdmi.fd(), *presenting)) {
                 std::fputs("HEVC DRM framebuffer import failed\n", stderr);
                 failed = true;
+                space.notify_one();
                 return;
             }
             const auto importNs = hx_direct::monotonicNs() - importStart;
@@ -149,6 +152,7 @@ struct Player {
             if (!hdmi.present(next.id)) {
                 std::fputs("HEVC atomic presentation failed\n", stderr);
                 failed = true;
+                space.notify_one();
                 return;
             }
             const auto done = hx_direct::steadyUs(hx_direct::Clock::now());
@@ -171,6 +175,20 @@ struct Player {
     }
     bool drain() {
         while (!failed) {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (pending->buf[0]) {
+                    // Give a fresh picture one refresh to leave the slot.
+                    // Once it grows old, decode forward and replace it.
+                    const auto now = hx_direct::Clock::now();
+                    const auto nextRefresh = now + std::chrono::nanoseconds(frameNs / 2);
+                    const auto ageLimit = hx_direct::Clock::time_point(
+                        std::chrono::microseconds(pending->pts)) + std::chrono::nanoseconds(frameNs);
+                    space.wait_until(lock, std::min(nextRefresh, ageLimit),
+                        [&]{ return !pending->buf[0] || failed; });
+                }
+            }
+            if (failed) return false;
             const int rc = avcodec_receive_frame(codec, frame);
             if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return true;
             if (rc < 0 || frame->format != AV_PIX_FMT_DRM_PRIME ||

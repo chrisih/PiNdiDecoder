@@ -384,8 +384,13 @@ def apply_bundle(bundle, checksum, installer=False, staged=None):
         if snapshot(RECOVERY) != {"running": True, "enabled": True}:
             raise RuntimeError("Boot recovery not available; run the installer first")
         units = {PLAYER: snapshot(PLAYER, missing=installer), WEB: snapshot(WEB, missing=installer)}
+        saved_paths = paths()
+        # A web update from older main can still have the older boot recovery.
+        # Only the installer touches HEVC files, after refreshing recovery.
+        if staged is None:
+            saved_paths.pop("pindi-hevc-test", None)
         journal = {"version": 1, "installer": installer, "units": units,
-                   "files": {name: file_snapshot(path) for name, path in paths().items()}}
+                   "files": {name: file_snapshot(path) for name, path in saved_paths.items()}}
         atomic_write(ROOT / "transaction.json", json.dumps(journal).encode(), 0o600)
         try:
             if units[WEB] is not None:
