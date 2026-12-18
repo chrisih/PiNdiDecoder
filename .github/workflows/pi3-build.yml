@@ -79,6 +79,7 @@ jobs:
             install -m755 build/pindi-advanced-hx-render dist/
             python3 experiments/advanced-hx/package_ui.py build dist/webui.py
             cp README.md install.sh quiet-hdmi-boot.py dist/
+            cp -r systemd dist/
             cp experiments/advanced-hx/receive.cpp dist/advanced-receive.cpp
             mkdir -p dist/advanced-speedhq
             cp experiments/sdk-isp/player.cpp dist/advanced-speedhq/isp.cpp

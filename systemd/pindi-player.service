@@ -1,0 +1,23 @@
+[Unit]
+Description=PiNdiDecoder HDMI player
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+Requires=pindi-recovery.service
+After=pindi-recovery.service
+ConditionPathExists=/var/lib/pindi/selection.json
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+Nice=-10
+ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui --player-service
+ExecStopPost=/usr/bin/python3 /usr/local/bin/pindi-webui --player-restore
+Restart=always
+RestartPreventExitStatus=78
+RestartSec=5
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=300
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target

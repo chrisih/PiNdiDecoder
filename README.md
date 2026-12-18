@@ -398,3 +398,20 @@ Use the exact source name returned by the first call. Selecting it saves the
 selection and starts playback using the current profile and existing boot
 preference. A successful response confirms the service restart. Check status
 for received frames. Reboot returns HTTP 202 when systemd accepts the request.
+
+
+### Player service updates and recovery
+
+The installer and web updater require a matched player, web controller,
+administration module and systemd units. Use the installer to migrate a
+release that predates the recovery service. A web update or manual rollback
+runs in a separate systemd job. The web response acknowledges scheduling.
+Check the result with `journalctl -u pindi-update.service`.
+
+Before a change, the administration module saves a durable transaction
+journal and records service enablement and activity. An interrupted update
+is replayed by pindi-recovery.service before playback and the web controller
+start. The player health check verifies a stable playback process.
+Check frame and HDMI diagnostics separately. The installer includes locally
+compiled Advanced playback files in the transaction when an SDK is supplied.
+The standard SDK, OS packages and boot settings are managed separately.
