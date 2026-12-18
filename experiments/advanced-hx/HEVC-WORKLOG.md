@@ -45,3 +45,12 @@ first on-Pi checkpoint is the managed Quality smoke test. Logs are written
 to a persistent directory under pi's home and then copied to the workspace.
 
 Main and the installed player are outside the release-candidate tests.
+
+
+## Verified package checkpoint
+
+* Baseline player and local HEVC decoder compiled on Pi 4. All 32 Python tests passed.
+* Candidate source 0b45b4c passed the real installer check with the authorized local Advanced SDK and installed Raspberry Pi FFmpeg libraries. The test reused the unchanged audio and display tools from checksum-verified Main build 101-1.
+* Persistent Pi directory: /home/pi/.local/state/pindi-hevc-release/f1f2dd5. Re-run build-checkpoint.sh and package-checkpoint.sh from there. The matched test artifact is release-candidate.tar.gz, SHA-256 3589e4dc9b89f04be81b076490b6d3aef712cf032fca672f13fbc75f53e5fab4.
+* The next test is quality-checkpoint.sh in the same directory. Check quality-checkpoint.log and quality-raw.log before repeating it.
+* Installer check mode does not start the player. A populated boot test and an actual sender interruption remain pending.
