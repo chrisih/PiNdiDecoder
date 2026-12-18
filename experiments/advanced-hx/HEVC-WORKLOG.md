@@ -89,3 +89,18 @@ persistent directory, then removes the isolated player, web and recovery
 units. The timer and manual test do not change the production installation.
 If no sender outage is recorded before cleanup, rerun the isolated setup
 in a fresh namespace or remove the old test directory after saving its logs.
+
+## Live outage observation
+
+The KGRLAPTOP HDMI path resumed after a 2.903 s output gap and a 3.052 s
+SDK delivery gap. The next interval at the nominal rate reported 29.97
+HDMI fps. MainPID remained 1166, NRestarts remained 0, and the SDK drop
+counter rose from 6 to 96 across the gap. This observation alone does not
+identify what stopped the source. The raw journal and state snapshots
+are under Messungen/Pi4-HEVC-Release-Kandidat.
+
+A repeatable sender stop/restart fixture is staged in the persistent Pi
+directory under synthetic-outage. Run run.py from the parent directory
+after freeing HDMI. It starts a local SDK HEVC publisher, stops its
+process for three seconds, restarts it with the same source name and
+records the two receiver process IDs and the DRM fence gap.
