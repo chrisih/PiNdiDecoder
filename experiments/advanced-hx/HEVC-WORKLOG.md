@@ -104,3 +104,16 @@ directory under synthetic-outage. Run run.py from the parent directory
 after freeing HDMI. It starts a local SDK HEVC publisher, stops its
 process for three seconds, restarts it with the same source name and
 records the two receiver process IDs and the DRM fence gap.
+
+## Controlled sender restart passed
+
+The local SDK HEVC publisher stopped for 3.001 s and returned under the
+same source name. Peak SDK delivery interval was 4.061 s. The atomic
+HDMI fence interval was 4.054 s, with 12.1 ms age on the first new frame
+and 270 further presentations. Both receiver and decoder kept their
+PIDs, with zero SDK drops and queue flushes. The approximately one second
+beyond the deliberate downtime occurred before decoder delivery.
+
+Synthetic fixture code and receiver/DRM logs are copied to
+Messungen/Pi4-HEVC-Release-Kandidat/synthetic-outage. The live test units
+were stopped and removed. The installed player was outside the test.
