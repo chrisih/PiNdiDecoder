@@ -85,9 +85,7 @@ if ((!check)); then
   fi
 fi
 tmp=$(mktemp -d)
-was_running=0
 cleanup() {
-  if ((was_running)); then sudo systemctl start pindi-player || true; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -103,6 +101,7 @@ mkdir "$tmp/player"
 tar -xzf "$artifact" -C "$tmp/player"
 test -f "$tmp/player/pindi"
 test -f "$tmp/player/webui.py"
+test -f "$tmp/player/systemd/pindi_admin.py"
 
 unpack_sdk() {
   local input=$1 installer=$2 output=$3 entry
@@ -230,10 +229,6 @@ install_atomic() {
   sudo install -m "$mode" "$input" "$swap"
   sudo mv -fT -- "$swap" "$destination"
 }
-if sudo systemctl is-active --quiet pindi-player; then
-  sudo systemctl stop pindi-player
-  was_running=1
-fi
 if [[ -n $std_lib ]]; then
   sudo install -d /usr/local/lib
   std_name=$(basename "$std_lib")
@@ -241,27 +236,11 @@ if [[ -n $std_lib ]]; then
   sudo ln -sfn "$std_name" /usr/local/lib/libndi.so.6
   sudo /sbin/ldconfig
 fi
-if [[ -n $stage ]]; then
-  sudo install -d -m755 /opt/pindi-advanced
-  install_atomic 644 "$stage/libndi_advanced.so.6" /opt/pindi-advanced/libndi_advanced.so.6
-  install_atomic 755 "$stage/pindi-advanced-hx-receive" /opt/pindi-advanced/pindi-advanced-hx-receive
-  if [[ -f $stage/pindi-hevc-test ]]; then
-    install_atomic 755 "$stage/pindi-hevc-test" /opt/pindi-advanced/pindi-hevc-test
-  fi
-  if [[ -f $stage/pindi-sdk-isp ]]; then
-    install_atomic 755 "$stage/pindi-sdk-isp" /opt/pindi-advanced/pindi-sdk-isp
-  fi
-  if [[ -f $stage/pindi-advanced-speedhq ]]; then
-    install_atomic 755 "$stage/pindi-advanced-speedhq" /opt/pindi-advanced/pindi-advanced-speedhq
-  else
-    sudo rm -f /opt/pindi-advanced/pindi-advanced-speedhq
-  fi
-fi
+web_load_state=$(sudo systemctl show -p LoadState --value pindi-webui.service)
+args=(install "$artifact")
+if [[ -n $stage ]]; then args+=("$stage"); fi
+sudo python3 "$tmp/player/systemd/pindi_admin.py" "${args[@]}"
 sudo systemctl enable --now avahi-daemon
-if [[ -f $tmp/player/libpindi-hwdec.so ]]; then
-  install_atomic 755 "$tmp/player/libpindi-hwdec.so" /usr/local/bin/libpindi-hwdec.so
-fi
-install_atomic 755 "$tmp/player/pindi" /usr/local/bin/pindi
 # Existing Full HD splash images use a standalone copy of the NV12 renderer.
 splash=/opt/pindi-boot-splash
 if [[ -f $tmp/player/pindi-advanced-hx-render && -f $splash/logo-strip.nv12 && -f $splash/start.sh &&
@@ -289,21 +268,6 @@ if [[ -n $temp_soft_limit ]]; then
   fi
   echo "temp_soft_limit=$temp_soft_limit takes effect after reboot. Above 60 °C it can cause instability without good cooling. Backup: $cfg.pindi-backup"
 fi
-# Install the network controller and publish its API via DNS-SD.
-install_atomic 755 "$tmp/player/webui.py" /usr/local/bin/pindi-webui
-sudo tee /etc/systemd/system/pindi-webui.service >/dev/null <<'UNIT'
-[Unit]
-Description=PiNdiDecoder Web UI
-After=network-online.target avahi-daemon.service
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui
-Restart=on-failure
-UMask=0077
-NoNewPrivileges=true
-[Install]
-WantedBy=multi-user.target
-UNIT
 if ((ram_logs)); then
   sudo install -d /etc/systemd/journald.conf.d
   printf "[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n" | sudo tee /etc/systemd/journald.conf.d/90-pindi.conf >/dev/null
@@ -322,8 +286,9 @@ sudo install -d /etc/sysctl.d
 printf "net.core.rmem_max=8388608\nnet.core.rmem_default=2097152\n" | sudo tee /etc/sysctl.d/90-pindi-network.conf >/dev/null
 sudo sysctl -q -p /etc/sysctl.d/90-pindi-network.conf || true
 sudo systemctl daemon-reload
-sudo systemctl enable pindi-webui
-sudo systemctl restart pindi-webui
+if [[ $web_load_state == not-found ]]; then
+  sudo systemctl enable --now pindi-webui
+fi
 cat > "$tmp/pindi-control.service" <<'XML'
 <?xml version="1.0" standalone="no"?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
@@ -337,10 +302,6 @@ cat > "$tmp/pindi-control.service" <<'XML'
 </service-group>
 XML
 install_atomic 644 "$tmp/pindi-control.service" /etc/avahi/services/pindi-control.service
-if ((was_running)); then
-  sudo systemctl start pindi-player
-  was_running=0
-fi
 echo "Web UI: sudo systemctl start pindi-webui"
 echo "Password: sudo cat /var/lib/pindi/web-token"
 echo "Installed. Run: pindi --list"

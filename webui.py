@@ -7,7 +7,9 @@ from pathlib import Path
 import html
 import urllib.request, tempfile, hashlib, tarfile, shutil
 import base64
-import select, struct
+import select, struct, sys
+sys.path.insert(0, "/usr/local/lib/pindi")
+import pindi_admin as admin
 
 ROOT=Path("/var/lib/pindi")
 ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -25,27 +27,6 @@ ADVANCED_RUNTIME=Path("/opt/pindi-advanced")
 ADVANCED_RELEASE_ID=""
 ADVANCED_RELEASE_TOOLS={}
 SERVICE="pindi-player.service"
-UNIT=Path("/etc/systemd/system")/SERVICE
-UNIT_TEXT="""[Unit]
-Description=PiNdiDecoder HDMI player
-After=network-online.target avahi-daemon.service
-Wants=network-online.target
-StartLimitIntervalSec=0
-[Service]
-Type=simple
-Nice=-10
-ExecStart=/usr/bin/python3 /usr/local/bin/pindi-webui --player-service
-ExecStopPost=/usr/bin/python3 /usr/local/bin/pindi-webui --player-restore
-Restart=always
-RestartSec=5
-LogRateLimitIntervalSec=30s
-LogRateLimitBurst=300
-TimeoutStopSec=5
-UMask=0077
-NoNewPrivileges=true
-[Install]
-WantedBy=multi-user.target
-"""
 def ctl(*args,check=True):
     return subprocess.run(["systemctl",*args],check=check,timeout=20,capture_output=True,text=True)
 _uart_core_lock=None
@@ -121,36 +102,38 @@ def live_status():
     except OSError:
         pass
     return result
-def install_unit():
-    if not UNIT.exists() or UNIT.read_text()!=UNIT_TEXT:
-        tmp=UNIT.with_suffix(".tmp")
-        tmp.write_text(UNIT_TEXT)
-        tmp.chmod(0o644)
-        tmp.replace(UNIT)
-        ctl("daemon-reload")
 def audio_enabled():
     return not (ROOT/"audio-muted").exists()
 
 def set_audio_enabled(enabled):
-    if enabled == audio_enabled():
-        return
-    muted = ROOT/"audio-muted"
-    if enabled:
-        muted.unlink()
-    else:
-        muted.touch()
-    ctl("try-restart", SERVICE)
+    with admin.locked():
+        admin.ensure_clean()
+        if enabled == audio_enabled():
+            return
+        muted = ROOT / "audio-muted"
+        previous = admin.file_snapshot(muted)
+        if enabled:
+            admin.remove(muted)
+        else:
+            admin.atomic_write(muted, b"", 0o600)
+        try:
+            ctl("try-restart", SERVICE)
+        except (OSError, subprocess.SubprocessError):
+            admin.restore_file(muted, previous)
+            raise
+
 
 def stop_player():
-    ctl("stop",SERVICE)
-def start_player(source,profile):
+    admin.change_selection()
+
+
+def start_player(source, profile, autostart=None):
     global state
-    if not source or profile not in profiles: raise ValueError("Invalid selection")
-    state={"source":source,"profile":profile}
-    tmp=ROOT/"selection.tmp"
-    tmp.write_text(json.dumps(state))
-    tmp.replace(ROOT/"selection.json")
-    ctl("restart",SERVICE)
+    selection = admin.validate_selection({"source": source, "profile": profile})
+    admin.change_selection(selection, autostart=autostart)
+    state = selection
+
+
 NDI_CONFIG=Path("/etc/pindi/ndi-config.v1.json")
 def ndi_env():
     env=os.environ.copy()
@@ -176,8 +159,7 @@ def switch_cec_source(step):
     with lock:
         source=adjacent_source(sources,state["source"],step)
         if source and source!=state["source"]:
-            start_player(source,state["profile"])
-            ctl("enable",SERVICE)
+            start_player(source,state["profile"],autostart=True)
             print(f"[CEC] Selected {source}; autostart enabled",flush=True)
 
 
@@ -344,11 +326,12 @@ def restore_player_tuning():
         TUNING_STATE.unlink(missing_ok=True)
 
 def service_main():
-    saved=json.loads((ROOT/"selection.json").read_text())
-    source=saved["source"]
-    profile=saved["profile"]
-    if not isinstance(source,str) or not source or profile not in profiles:
-        raise ValueError("Invalid selection")
+    try:
+        saved = admin.validate_selection(json.loads((ROOT/"selection.json").read_text()))
+    except (OSError, ValueError) as error:
+        print(f"Invalid player configuration: {error}", file=sys.stderr)
+        sys.exit(78)
+    source, profile = saved["source"], saved["profile"]
     apply_player_tuning()
     env=ndi_env()
     tools=release_tools()
@@ -386,118 +369,48 @@ def player_version(path="/usr/local/bin/pindi"):
     except (OSError,subprocess.SubprocessError):
         pass
     return "Unbekannt (älterer Build)"
-BACKUP=ROOT/"rollback.tar"
-TARGET=Path("/usr/local/bin/pindi")
-UI=Path("/usr/local/bin/pindi-webui")
-def save_backup():
-    fd,tmp=tempfile.mkstemp(dir=ROOT)
+BACKUP = ROOT / admin.BACKUP
+
+
+def schedule_bundle(archive):
+    admin.preflight(admin.read_bundle(archive))
+    fd, filename = tempfile.mkstemp(prefix="update-", suffix=".tar.gz", dir=ROOT)
     try:
-        with os.fdopen(fd,"wb") as out:
-            with tarfile.open(fileobj=out,mode="w") as tar:
-                tar.add(TARGET,arcname="pindi",recursive=False)
-                tar.add(UI,arcname="webui.py",recursive=False)
+        with os.fdopen(fd, "wb") as out:
+            out.write(archive)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp,BACKUP)
-        fd_dir=os.open(ROOT,os.O_DIRECTORY)
-        try: os.fsync(fd_dir)
-        finally: os.close(fd_dir)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-def restore_backup():
-    running=active()
-    with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:
-        d=Path(directory)
-        with tarfile.open(BACKUP,"r") as tar:
-            for name in ("pindi","webui.py"):
-                member=tar.getmember(name)
-                if not member.isfile() or member.size>32*1024*1024:
-                    raise ValueError("Invalid backup")
-                (d/name).write_bytes(tar.extractfile(member).read())
-                (d/name).chmod(0o755)
-        compile((d/"webui.py").read_bytes(),str(UI),"exec")
-        subprocess.run([str(d/"pindi"),"--version"],check=True,timeout=5,capture_output=True)
-        stop_player()
-        shutil.copy2(TARGET,d/"current-player")
-        shutil.copy2(UI,d/"current-ui")
-        try:
-            os.replace(d/"pindi",TARGET)
-            os.replace(d/"webui.py",UI)
-            if running: start_player(state["source"],state["profile"])
-        except Exception:
-            os.replace(d/"current-player",TARGET)
-            os.replace(d/"current-ui",UI)
-            if running: start_player(state["source"],state["profile"])
-            raise
-    (ROOT/"installed-sha256").unlink(missing_ok=True)
-    return player_version()
+        subprocess.run(["systemd-run", "--unit=pindi-update", "--on-active=2s", "--collect",
+                        "/usr/bin/python3", "/usr/local/lib/pindi/pindi_admin.py",
+                        "update", filename], check=True, timeout=20)
+    except Exception:
+        Path(filename).unlink(missing_ok=True)
+        raise
+
+
 def update_player():
-    base="https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
+    base = "https://github.com/chrisih/PiNdiDecoder/releases/latest/download/"
     try:
-        model=Path("/proc/device-tree/model").read_text().rstrip("\0")
-    except FileNotFoundError:
-        model=""
-    variant="pi4b" if model.startswith("Raspberry Pi 4 Model B") else "pi3b"
-    name=f"pindi-{variant}-arm64-bookworm.tar.gz"
-    target=Path("/usr/local/bin/pindi")
-    ui=Path("/usr/local/bin/pindi-webui")
-    with tempfile.TemporaryDirectory(dir="/usr/local/bin") as directory:
-        d=Path(directory)
-        def download(filename,limit):
-            with urllib.request.urlopen(base+filename,timeout=30) as response:
-                data=response.read(limit+1)
-            if len(data)>limit: raise ValueError("Download too large")
-            return data
-        archive=download(name,32*1024*1024)
-        checksum=download(name+".sha256",4096).decode().split()[0]
-        if hashlib.sha256(archive).hexdigest()!=checksum:
-            raise ValueError("Checksum mismatch")
-        (d/"archive").write_bytes(archive)
-        with tarfile.open(d/"archive","r:gz") as tar:
-            member=next(m for m in tar.getmembers() if m.name in ("./pindi","pindi") and m.isfile())
-            if member.size>32*1024*1024: raise ValueError("Binary too large")
-            binary=tar.extractfile(member).read()
-            member=next(m for m in tar.getmembers() if m.name in ("./webui.py","webui.py") and m.isfile())
-            if member.size>1024*1024: raise ValueError("Web UI too large")
-            ui_data=tar.extractfile(member).read()
-            compile(ui_data,str(ui),"exec")
-        if binary[:6]!=bytes([127,69,76,70,2,1]) or binary[18:20]!=bytes([183,0]):
-            raise ValueError("Not an ARM64 ELF binary")
-        candidate=d/"pindi"
-        candidate.write_bytes(binary)
-        candidate.chmod(0o755)
-        deps=subprocess.run(["ldd",str(candidate)],capture_output=True,text=True,timeout=10)
-        if deps.returncode or "not found" in deps.stdout: raise ValueError("Missing dependencies")
-        ui_candidate=d/"webui"
-        ui_candidate.write_bytes(ui_data)
-        ui_candidate.chmod(0o755)
-        if candidate.read_bytes()==target.read_bytes() and ui_data==ui.read_bytes():
-            return player_version(target),active()
-        subprocess.run([str(candidate),"--version"],check=True,timeout=5,capture_output=True)
-        save_backup()
-        shutil.copy2(ui,d/"ui-backup")
-        running=active()
-        shutil.copy2(target,d/"backup")
-        stop_player()
-        try:
-            os.replace(candidate,target)
-            os.replace(ui_candidate,ui)
-            if running:
-                start_player(state["source"],state["profile"])
-                pid=ctl("show",SERVICE,"-p","MainPID","--value").stdout.strip()
-                if not pid or pid=="0": raise ValueError("New player did not start")
-                for _ in range(6):
-                    time.sleep(2)
-                    if not active() or ctl("show",SERVICE,"-p","MainPID","--value").stdout.strip()!=pid:
-                        raise ValueError("New player exited or restarted")
-        except Exception:
-            stop_player()
-            os.replace(d/"backup",target)
-            os.replace(d/"ui-backup",ui)
-            if running: start_player(state["source"],state["profile"])
-            raise
-        (ROOT/"installed-sha256").write_text(checksum)
-        return player_version(target), running
+        model = Path("/proc/device-tree/model").read_text()
+    except OSError:
+        model = ""
+    variant = "pi4b" if model.startswith("Raspberry Pi 4 Model B") else "pi3b"
+    name = f"pindi-{variant}-arm64-bookworm.tar.gz"
+
+    def download(filename, limit):
+        with urllib.request.urlopen(base+filename, timeout=30) as response:
+            data = response.read(limit+1)
+        if len(data) > limit:
+            raise ValueError("Download too large")
+        return data
+
+    archive = download(name, 32*1024**2)
+    checksum = download(name+".sha256", 4096).decode().split()
+    if not checksum or hashlib.sha256(archive).hexdigest() != checksum[0]:
+        raise ValueError("Checksum mismatch")
+    schedule_bundle(archive)
+
+
 class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         import base64
@@ -611,7 +524,7 @@ s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlge
             respond(200, selected)
         except (ValueError, RecursionError) as error:
             respond(400, {"error": str(error)})
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, subprocess.SubprocessError):
             respond(503, {"error": "Player control unavailable"})
 
     def do_POST(self):
@@ -645,21 +558,14 @@ s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlge
             action=form.get("action",[""])[0]
             with lock:
                 if action=="stop":
-                    ctl("disable",SERVICE)
                     stop_player()
-                elif action=="rollback":
-                    after=restore_backup()
-                    self.reply(200,html.escape("Wiederhergestellt: "+after)+' <a href="/">Neu laden</a>')
-                    self.wfile.flush()
-                    ctl("--no-block","restart","pindi-webui.service")
-                    return
-                elif action=="update":
-                    before=player_version()
-                    after,running=update_player()
-                    message="Update installiert" if before!=after else "Version unverändert (erneut installiert)"
-                    self.reply(200,html.escape(message+": "+before+" → "+after)+'<p>Webinterface startet neu. <a href="/">Neu laden</a></p>')
-                    self.wfile.flush()
-                    subprocess.run(["systemctl","--no-block","restart","pindi-webui.service"],check=True,timeout=5)
+                elif action in ("rollback", "update"):
+                    if action == "rollback":
+                        with BACKUP.open("rb") as backup:
+                            schedule_bundle(backup.read(32*1024**2+1))
+                    else:
+                        update_player()
+                    self.reply(202, 'Vorgang geplant. Ergebnis im Journal von pindi-update.service. <a href="/">Neu laden</a>')
                     return
                 elif action=="audio":
                     set_audio_enabled(form.get("audio")==["1"])
@@ -667,10 +573,9 @@ s.textContent=a.length+" Quellen gefunden";}catch(e){s.textContent="Suche fehlge
                     source=form["source"][0].strip()
                     profile=form["profile"][0]
                     if not source or len(source)>512 or profile not in profiles: raise ValueError()
-                    start_player(source,profile)
-                    ctl("enable" if form.get("autostart")==["1"] else "disable",SERVICE)
+                    start_player(source,profile,autostart=form.get("autostart")==["1"])
                 else: raise ValueError()
-        except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError,SyntaxError) as e:
+        except (ValueError,KeyError,OSError,subprocess.SubprocessError,tarfile.TarError,StopIteration,IndexError,SyntaxError,RuntimeError) as e:
             self.reply(400,html.escape("Fehler: "+str(e))+' <a href="/">Zurück</a>'); return
         self.send_response(303)
         self.send_header("Location","/")
@@ -679,18 +584,13 @@ csrf=secrets.token_urlsafe(32)
 try:
     saved=json.loads((ROOT/"selection.json").read_text())
     if saved.get("profile") in profiles and isinstance(saved.get("source"),str): state=saved
-except (OSError,ValueError): pass
+except (OSError,ValueError,AttributeError): pass
 def shutdown(signum,frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM,shutdown)
-install_unit()
 server=ThreadingHTTPServer(("0.0.0.0",8080),Handler)
 cec_stop=threading.Event()
 try:
-    resume=ROOT/"resume-after-update"
-    if resume.exists():
-        resume.unlink()
-        if state["source"]: start_player(state["source"],state["profile"])
     if os.environ.get("PINDI_CEC")!="0":
         threading.Thread(target=cec_remote,args=(cec_stop,),daemon=True).start()
     server.serve_forever()
