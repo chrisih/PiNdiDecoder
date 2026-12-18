@@ -36,4 +36,12 @@ keyframe request did not shorten it and was removed.
    command or script paths, and blockers here. Commit and push at each
    working milestone before starting the next hardware test.
 
+## Release-candidate split
+
+The release branch uses the synchronous implementation of hevc.cpp from
+6637155. It retains HEVC codec detection, measured DRM fencing, SDK queue
+metrics and the transactional installer from the integrated branch. The
+first on-Pi checkpoint is the managed Quality smoke test. Logs are written
+to a persistent directory under pi's home and then copied to the workspace.
+
 Main and the installed player are outside the release-candidate tests.
