@@ -223,6 +223,8 @@ systemd drop-in as shown in [Optional playback paths](#optional-playback-paths).
 | `PINDI_RT_PRIORITY` | `10` | `SCHED_FIFO` priority (1–49) of the HDMI presentation threads (standard player, SpeedHQ player, both DMA-BUF outputs). Decoding and network threads keep normal scheduling. The ISP player receives and presents in one thread and also keeps normal scheduling. `0` disables it. If the kernel refuses real-time scheduling, the player logs it and continues. |
 | `PINDI_RPS_CPUS` | unset | Hexadecimal CPU mask for Receive Packet Steering on all network interfaces except `lo`, for example `e` for CPUs 1–3. USB and network interrupts are handled on CPU0; RPS moves the packet processing to the other cores. |
 | `PINDI_VIDEO_ONLY` | enabled | With an NDI 6.4 or later runtime, the video receivers of all players request a video-only stream (video and metadata, no audio). HDMI audio has its own audio-only receiver, so the video connection no longer carries a second copy of the audio. With an older runtime the players log `video-only receive needs NDI 6.4` and keep the combined stream. `0` keeps the combined stream. |
+| `PINDI_OSD` | enabled | Shows the selected NDI source name in the lower-right corner for five seconds after the first displayed frame. The dark translucent label is at most half the HDMI width and uses a separate ARGB DRM overlay plane. `0` disables it. If no free overlay plane is available, playback continues without the label. |
+| `PINDI_OSD_SECONDS` | `5` | Label duration in seconds (1–30), for testing or local preferences. |
 
 The `fps=` lines of the standard player (`--diag`) report the network
 interface of the default route (override with `PINDI_NET_IFACE`), its receive

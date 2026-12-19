@@ -643,6 +643,7 @@ def play_hx(source, pipeline):
 def main():
     enable_performance_governor()
     source = sys.argv[1]
+    os.environ["PINDI_OSD_SOURCE"] = source
     pipeline = hx_pipeline()
     full_ndi_player = read_choice("PINDI_FULL_NDI_PLAYER", FULL_NDI_PLAYERS, "isp")
     speedhq_threads = read_choice("PINDI_SPEEDHQ_THREADS", SPEEDHQ_THREADS, "slice")

@@ -84,7 +84,7 @@ jobs:
             mkdir -p dist/advanced-speedhq
             cp experiments/advanced-hx/hevc.cpp dist/advanced-speedhq/hevc.cpp
             cp experiments/sdk-isp/player.cpp dist/advanced-speedhq/isp.cpp
-            cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp src/ndi_bandwidth.h src/rt_priority.h dist/advanced-speedhq/
+            cp experiments/speedhq/pipeline.cpp experiments/advanced-hx/direct_player.hpp src/display.hpp src/drm_osd.h src/uyvy_output.hpp src/fast_copy.hpp src/latency_stats.hpp src/ndi_bandwidth.h src/rt_priority.h dist/advanced-speedhq/
             tar -czf "$PINDI_PACKAGE.tar.gz" -C dist .
           '
       - uses: actions/upload-artifact@v4

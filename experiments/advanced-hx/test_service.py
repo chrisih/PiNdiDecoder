@@ -74,6 +74,14 @@ class HxRouting(unittest.TestCase):
             self.assertFalse(service.hevc_player_available())
         probe.assert_not_called()
 
+    def test_service_exports_source_name_for_osd(self):
+        with patch.object(service.sys, "argv", ["service.py", "Camera One"]), \
+             patch.object(service, "enable_performance_governor"), \
+             patch.object(service, "play_hx", side_effect=RuntimeError("stop")):
+            with self.assertRaises(SystemExit):
+                service.main()
+        self.assertEqual(os.environ["PINDI_OSD_SOURCE"], "Camera One")
+
 
 class QueueAccounting(unittest.TestCase):
     def test_replaced_frames_leave_pipeline(self):

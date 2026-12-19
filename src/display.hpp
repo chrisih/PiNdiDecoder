@@ -16,6 +16,7 @@
 #include <cerrno>
 #include "fast_copy.hpp"
 #include "uyvy_output.hpp"
+#include "drm_osd.h"
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -39,6 +40,7 @@ class Display {
     bool modeset=false, blockingPlaneUpdate=false;
     bool planar=false;
     uint32_t paddedHeight=0;
+    PindiOsd osd{};
     static double refresh(const drmModeModeInfo& m) {
         return m.htotal && m.vtotal ? 1000.0*m.clock/m.htotal/m.vtotal : m.vrefresh;
     }
@@ -106,6 +108,7 @@ class Display {
     }
     void cleanup() {
         if(fd<0)return;
+        pindi_osd_close(&osd);
         if(plane && modeset) drmModeSetPlane(fd,plane,crtc,0,0,0,0,0,0,0,0,0,0);
         if(saved && modeset) drmModeSetCrtc(fd,saved->crtc_id,saved->buffer_id,saved->x,saved->y,&connector,1,saved->mode_valid?&saved->mode:nullptr);
         for(auto& b:buffers) release(b);
@@ -117,6 +120,7 @@ public:
     Display(uint32_t w,uint32_t h,int rateN,int rateD,uint32_t padded=0,
             uint32_t planarFmt=DRM_FORMAT_YUV422,size_t planarBuffers=8)
         :buffers(padded?std::max<size_t>(2,planarBuffers):2),width(w),height(h),planar(padded!=0),paddedHeight(padded) {
+        pindi_osd_reset(&osd);
         const double fps=rateN>0 && rateD>0 ? double(rateN)/rateD : 60.0;
         try {
             for(int i=0;i<8 && fd<0;++i){
@@ -181,6 +185,7 @@ public:
             require(drmModeSetCrtc(fd,crtc,background.fb,0,0,&connector,1,&mode)==0,"HDMI modeset failed");
             modeset=true;
             std::cerr<<"HDMI "<<mode.hdisplay<<"x"<<mode.vdisplay<<" @ "<<refresh(mode)<<" Hz, YUV plane "<<plane<<" format "<<pixelFormat<<"\n";
+            pindi_osd_init(&osd,fd,crtc,plane,mode.hdisplay,mode.vdisplay,std::getenv("PINDI_OSD_SOURCE"));
         }catch(...){cleanup();throw;}
     }
     ~Display(){cleanup();}
@@ -229,6 +234,7 @@ public:
         require(planar && blockingPlaneUpdate,"Direct planar output requires blocking vc4 plane commits");
         require(drmModeSetPlane(fd,plane,crtc,b.fb,0,0,0,mode.hdisplay,mode.vdisplay,
                                 0,0,width<<16,height<<16)==0,"Planar plane update failed");
+        pindi_osd_tick(&osd);
     }
 private:
     void presentBuffer(Buffer& b,uint32_t w,uint32_t h,double aspect) {
@@ -248,6 +254,7 @@ private:
             do { rc=drmWaitVBlank(fd,&v); } while(rc!=0 && errno==EINTR);
             if(rc!=0) throw std::runtime_error("Vblank wait failed: "+std::string(std::strerror(errno)));
         }
+        pindi_osd_tick(&osd);
         next=(next+1)%static_cast<unsigned>(buffers.size());
     }
 public:

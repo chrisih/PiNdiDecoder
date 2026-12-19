@@ -349,6 +349,7 @@ def service_main():
     source, profile = saved["source"], saved["profile"]
     apply_player_tuning()
     env=ndi_env()
+    env["PINDI_OSD_SOURCE"]=source
     tools=release_tools()
     if tools and audio_enabled() and env.get("PINDI_AUDIO")!="0":
         audio=tools/"pindi-hdmi-audio"

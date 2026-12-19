@@ -14,6 +14,7 @@
 #include <drm_mode.h>
 #include <xf86drm.h>
 #include "hdmi_output.h"
+#include "drm_osd.h"
 
 enum { width=1920, height=1080, buffers=3 };
 struct buffer {
@@ -116,6 +117,7 @@ int main(int argc,char **argv) {
     struct buffer fb[buffers]={0};
     const size_t frame_size=width*height*3/2;
     unsigned char *frame=malloc(frame_size);
+    PindiOsd osd={.fd=-1,.map=MAP_FAILED};
     int top=0;
     int fd=open_hdmi_output(format,&crtc_id,&plane_id,&top);
     int result=1;
@@ -134,6 +136,7 @@ int main(int argc,char **argv) {
     }
     fprintf(stderr,"KMS mode clock=%u kHz, totals=%ux%u, refresh=%.3f Hz\n",crtc->mode.clock,crtc->mode.htotal,crtc->mode.vtotal,
             crtc->mode.htotal && crtc->mode.vtotal ? 1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
+    pindi_osd_init(&osd,fd,crtc_id,plane_id,crtc->width,crtc->height,getenv("PINDI_OSD_SOURCE"));
     drmModeFreeCrtc(crtc);
     for(unsigned i=0;i<buffers;++i) {
         if(allocate(fd,&fb[i],format)<0) { perror("allocate KMS framebuffer"); goto cleanup; }
@@ -168,6 +171,7 @@ int main(int argc,char **argv) {
             goto cleanup;
         }
         uint64_t end=now_ns();
+        pindi_osd_tick(&osd);
         printf("%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",++frames,previous?end-previous:0,end-start);
         previous=end;
     }
@@ -175,6 +179,7 @@ int main(int argc,char **argv) {
     drmModeSetPlane(fd,plane_id,crtc_id,0,0,0,0,0,0,0,0,0,0);
 cleanup:
     if(fd>=0) {
+        pindi_osd_close(&osd);
         for(unsigned i=0;i<buffers;++i) {
             if(fb[i].fb) drmModeRmFB(fd,fb[i].fb);
             if(fb[i].data && fb[i].data!=MAP_FAILED) munmap(fb[i].data,fb[i].storage.size);

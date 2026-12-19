@@ -17,6 +17,7 @@
 #include <xf86drm.h>
 #include "hdmi_output.h"
 #include "rt_priority.h"
+#include "drm_osd.h"
 
 enum { width=1920, height=1080 };
 static uint32_t plane_id, crtc_id;
@@ -31,6 +32,7 @@ static int drm=-1, decoder=-1, active=-1, queued_slot=-1;
 static unsigned crtc_index, imported_count;
 static uint64_t frames, segment_frames, dropped_stale;
 static uint64_t origin, last_update;
+static PindiOsd osd={.fd=-1,.map=MAP_FAILED};
 static struct {
     uint32_t handle, fb;
     int dmabuf_refs;
@@ -164,6 +166,7 @@ static void initialize(int fd,const struct v4l2_buffer *b) {
     fprintf(stderr,"DMABUF HDMI mode %ux%u %.3f Hz\n",crtc->width,crtc->height,
             crtc->mode.htotal && crtc->mode.vtotal ?
             1000.0*crtc->mode.clock/crtc->mode.htotal/crtc->mode.vtotal : (double)crtc->mode.vrefresh);
+    pindi_osd_init(&osd,drm,crtc_id,plane_id,crtc->width,crtc->height,getenv("PINDI_OSD_SOURCE"));
     drmModeFreeCrtc(crtc);
     drmModeRes *resources=drmModeGetResources(drm);
     if(!resources) fail("get KMS resources");
@@ -246,6 +249,7 @@ static void *presenter_loop(void *unused) {
             wait_vblank();
         }
         uint64_t end=now_ns();
+        pindi_osd_tick(&osd);
 
         pthread_mutex_lock(&lock);
         if(active>=0) release_slot_locked(active);
@@ -292,6 +296,7 @@ static void shutdown_plane_unlocked(int expected_fd) {
     }
     queued_slot=-1;
     active=-1;
+    pindi_osd_close(&osd);
     if(drmModeSetPlane(drm,plane_id,crtc_id,0,0,0,0,0,0,0,0,0,0)==0) wait_vblank();
     for(unsigned i=0;i<VIDEO_MAX_FRAME;++i) {
         if(slots[i].fb) drmModeRmFB(drm,slots[i].fb);

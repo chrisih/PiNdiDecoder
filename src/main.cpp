@@ -400,6 +400,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage: pindi --performance SOURCE | pindi [--diag] [--hwdec|--swtrace] --list | pindi SOURCE | pindi --play SOURCE | pindi --snapshot SOURCE\n";
         return 2;
     }
+    if (play) setenv("PINDI_OSD_SOURCE",argv[2],1);
     LoopWatchdog watchdog(play);
     std::signal(SIGINT, interrupt);
     std::signal(SIGTERM, interrupt);

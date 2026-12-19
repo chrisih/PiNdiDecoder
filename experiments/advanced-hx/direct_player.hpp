@@ -3,6 +3,7 @@
 #include <Processing.NDI.Advanced.h>
 #include "fast_copy.hpp"
 #include "rt_priority.h"
+#include "drm_osd.h"
 #include <drm.h>
 #include <drm_fourcc.h>
 #include <drm_mode.h>
@@ -73,6 +74,7 @@ class DrmNv12Output {
 	bool pacePairs_ = false;
 	uint32_t propFb_ = 0, propCrtc_ = 0, propFence_ = 0;
 	std::array<uint32_t, 8> propGeom_{};
+	PindiOsd osd_{};
 
 	struct ImportedSlot {
 		uint32_t handle = 0;
@@ -187,6 +189,7 @@ public:
 	enum class OpenStatus { ok, unsupported, error };
 
 	OpenStatus openOutput(int rateN, int rateD, bool probeOnly = false) {
+		pindi_osd_reset(&osd_);
 		const double fps = (rateN > 0 && rateD > 0) ? double(rateN) / rateD : 30.0;
 		const double pref = preferredRefresh();
 
@@ -309,6 +312,8 @@ public:
 			atomicEnabled_ = (!atomicEnv || std::strcmp(atomicEnv, "0") != 0) && setupAtomic();
 			std::fprintf(stderr, "DMABUF presentation=%s (in-process v4l2_dmabuf)\n",
 						 atomicEnabled_ ? "atomic fence" : "legacy vblank");
+			pindi_osd_init(&osd_, fd_, crtc_, plane_, kWidth, kHeight,
+						   std::getenv("PINDI_OSD_SOURCE"));
 			return OpenStatus::ok;
 		}
 		return OpenStatus::unsupported;
@@ -398,13 +403,17 @@ public:
 			int ready = 0;
 			do { ready = poll(&pfd, 1, 1000); } while (ready < 0 && errno == EINTR);
 			close(fence);
-			return ready > 0 && (pfd.revents & POLLIN);
+			const bool visible = ready > 0 && (pfd.revents & POLLIN);
+			if (visible) pindi_osd_tick(&osd_);
+			return visible;
 		}
 		if (drmModeSetPlane(fd_, plane_, crtc_, fb, 0, 0, 0, kWidth, kHeight,
 							0, 0, kWidth << 16, kHeight << 16) < 0)
 			return false;
 		planeActive_ = true;
-		return waitVblank();
+		const bool visible = waitVblank();
+		if (visible) pindi_osd_tick(&osd_);
+		return visible;
 	}
 
 	void disablePlane() {
@@ -417,6 +426,7 @@ public:
 
 	void closeOutput() {
 		if (fd_ < 0) return;
+		pindi_osd_close(&osd_);
 		disablePlane();
 		clearImportedSlots();
 		if (modeset_ && savedCrtc_) {
