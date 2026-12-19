@@ -167,8 +167,9 @@ static inline uint32_t pindi_osd_find_plane(int fd, uint32_t crtc, uint32_t vide
     unsigned crtc_index = 0;
     while (crtc_index < (unsigned)resources->count_crtcs && resources->crtcs[crtc_index] != crtc)
         ++crtc_index;
+    const int found_crtc = crtc_index < (unsigned)resources->count_crtcs;
     drmModeFreeResources(resources);
-    if (crtc_index >= 32) return 0;
+    if (!found_crtc || crtc_index >= 32) return 0;
 
     drmModePlaneResPtr planes = drmModeGetPlaneResources(fd);
     if (!planes) return 0;
@@ -178,7 +179,7 @@ static inline uint32_t pindi_osd_find_plane(int fd, uint32_t crtc, uint32_t vide
         if (!plane) continue;
         const int type = pindi_osd_plane_type(fd, plane->plane_id);
         int supports = 0;
-        if (plane->plane_id != video_plane && !plane->fb_id && !plane->crtc_id && type == 0 &&
+        if (plane->plane_id != video_plane && !plane->fb_id && !plane->crtc_id && type == DRM_PLANE_TYPE_OVERLAY &&
             (plane->possible_crtcs & (1u << crtc_index))) {
             for (uint32_t j = 0; j < plane->count_formats; ++j)
                 if (plane->formats[j] == DRM_FORMAT_ARGB8888) supports = 1;
@@ -210,8 +211,46 @@ static inline void pindi_osd_raise_plane(PindiOsd* osd) {
     drmModeFreeObjectProperties(props);
 }
 
+static inline size_t pindi_osd_label(unsigned char* label, size_t capacity, const char* text) {
+    const unsigned char* input = (const unsigned char*)text;
+    size_t count = 0;
+    while (*input && count < capacity) {
+        const unsigned char first = *input++;
+        unsigned char glyph = '?';
+        if (first >= ' ' && first <= '~') {
+            glyph = first;
+        } else if (first >= 0xC2 && first <= 0xF4) {
+            unsigned remaining = first <= 0xDF ? 1 : first <= 0xEF ? 2 : 3;
+            if (first == 0xC3) {
+                switch (*input) {
+                    case 0x84: glyph = 0x80; break; /* Ä */
+                    case 0x96: glyph = 0x81; break; /* Ö */
+                    case 0x9C: glyph = 0x82; break; /* Ü */
+                    case 0xA4: glyph = 0x83; break; /* ä */
+                    case 0xB6: glyph = 0x84; break; /* ö */
+                    case 0xBC: glyph = 0x85; break; /* ü */
+                    case 0x9F: glyph = 0x86; break; /* ß */
+                }
+            }
+            while (remaining && (*input & 0xC0) == 0x80) {
+                ++input;
+                --remaining;
+            }
+        }
+        label[count++] = glyph;
+    }
+    return count + (*input != 0);
+}
+
 static inline const uint8_t* pindi_osd_glyph(unsigned char value) {
-    if (value < ' ' || value > '~') return pindi_osd_font['?' - ' '];
+    static const uint8_t german[][7] = {
+        {10, 0, 14, 17, 31, 17, 17}, {10, 0, 14, 17, 17, 17, 14},
+        {10, 0, 17, 17, 17, 17, 14}, {10, 0, 14, 1, 15, 17, 15},
+        {10, 0, 14, 17, 17, 17, 14}, {10, 0, 17, 17, 17, 19, 13},
+        {12, 18, 18, 20, 18, 18, 22}
+    };
+    if (value >= 0x80 && value <= 0x86) return german[value - 0x80];
+    if (value < ' ' || value > '~') value = '?';
     return pindi_osd_font[value - ' '];
 }
 
@@ -268,29 +307,23 @@ static inline int pindi_osd_init(PindiOsd* osd, int fd, uint32_t crtc, uint32_t 
     if ((disabled && strcmp(disabled, "0") == 0) || !text || !*text ||
         !screen_width || !screen_height) return 0;
 
-    size_t length = strlen(text);
+    unsigned char label[128];
+    size_t length = pindi_osd_label(label, sizeof(label), text);
     const uint32_t margin = screen_width >= 1920 ? 32 : 20;
     const uint32_t padding = screen_width >= 1920 ? 18 : 12;
     const uint32_t max_width = screen_width / 2;
     const uint32_t max_text_width = max_width > 2 * padding ? max_width - 2 * padding : 0;
     unsigned scale = screen_height >= 1080 ? 6 : 4;
     while (scale > 1 && length * 6u * scale > max_text_width) --scale;
-    if (scale == 0 || max_text_width == 0) return 0;
     const size_t max_chars = max_text_width / (6u * scale);
-    char label[129];
-    if (length > sizeof(label) - 1) length = sizeof(label) - 1;
-    memcpy(label, text, length);
-    label[length] = '\0';
-    if (length > max_chars) {
-        if (max_chars <= 3) return 0;
-        length = max_chars;
-        label[length - 3] = '.';
-        label[length - 2] = '.';
-        label[length - 1] = '.';
-        label[length] = '\0';
+    if (!max_chars) return 0;
+    if (length > sizeof(label) || length > max_chars) {
+        length = max_chars < sizeof(label) ? max_chars : sizeof(label);
+        if (length <= 3) return 0;
+        memset(label + length - 3, '.', 3);
     }
 
-    osd->width = max_width;
+    osd->width = (uint32_t)length * 6u * scale + 2u * padding;
     osd->height = 7u * scale + 2u * padding;
     osd->x = screen_width > osd->width + margin ? screen_width - osd->width - margin : 0;
     osd->y = screen_height > osd->height + margin ? screen_height - osd->height - margin : 0;
@@ -357,7 +390,9 @@ static inline void pindi_osd_close(PindiOsd* osd) {
 
 static inline void pindi_osd_tick(PindiOsd* osd) {
     if (osd->fd < 0 || !osd->fb || !osd->plane || !osd->map) return;
+    if (osd->shown_at_ns && !osd->visible) return;
     const uint64_t now = pindi_osd_now_ns();
+    if (!now) return;
     if (!osd->shown_at_ns) {
         if (drmModeSetPlane(osd->fd, osd->plane, osd->crtc, osd->fb, 0,
                             osd->x, osd->y, osd->width, osd->height,
@@ -377,7 +412,10 @@ static inline void pindi_osd_tick(PindiOsd* osd) {
                             0, 0, 0, 0, 0, 0) == 0) {
             osd->visible = 0;
             fprintf(stderr, "[osd] source label hidden\n");
+        } else {
+            fprintf(stderr, "[osd] source label disable failed; releasing overlay\n");
         }
+        pindi_osd_release(osd);
     }
 }
 

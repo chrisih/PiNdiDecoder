@@ -125,6 +125,7 @@ int main(int argc,char **argv) {
         fputs("No compatible active HDMI output and overlay found\n",stderr);
         goto cleanup;
     }
+    if(drmSetMaster(fd)!=0) { perror("acquire DRM master"); goto cleanup; }
     if(!frame) { perror("allocate input"); goto cleanup; }
     if(getenv("PINDI_HX_SERVICE")) setvbuf(stdout,NULL,_IOLBF,0);
     drmModeCrtcPtr crtc=drmModeGetCrtc(fd,crtc_id);
